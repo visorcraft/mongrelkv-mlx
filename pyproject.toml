@@ -14,6 +14,11 @@ dependencies = [
     "numpy>=1.24.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/visorcraft/mongrelkv-mlx"
+Repository = "https://github.com/visorcraft/mongrelkv-mlx"
+Specification = "https://github.com/visorcraft/MongrelKV"
+
 [project.optional-dependencies]
 cpu = ["mlx[cpu]"]
 dev = [

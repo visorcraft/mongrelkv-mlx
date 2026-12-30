@@ -1,6 +1,8 @@
 # mongrelkv-mlx
 
-Standalone Mindfall **MongrelKV** (`.mkkv` v1/v2), **MHSP** v1/v2 (Qwen4), and **CHSP** v1/v2 (Cascade 3 / Nemotron-H) binary page loader and native cache hydrator for **stock unmodified `mlx-lm`** on Apple Silicon.
+Standalone [**Mindfall™**](https://github.com/visorcraft/mindfall) [**MongrelKV™**](https://github.com/visorcraft/MongrelKV) (`.mkkv` v1/v2), **MHSP** v1/v2 (Qwen4), and **CHSP** v1/v2 (Cascade 3 / Nemotron-H) binary page loader and native cache hydrator for **stock unmodified `mlx-lm`** on Apple Silicon.
+
+See the canonical wire-format specifications and conformance vectors in [`visorcraft/MongrelKV`](https://github.com/visorcraft/MongrelKV) (`v1.0.0`) and benchmark evaluations in [`visorcraft/visorcraft-papers`](https://github.com/visorcraft/visorcraft-papers).
 
 ## Why
 
@@ -97,6 +99,7 @@ curl -s http://localhost:8080/v1/chat/completions \
 - **Live cache extraction & dynamic capabilities**: Exports `extract_mkkv_page`, `extract_mhsp_page`, `extract_chsp_page`, `extract_mongrelkv_page`, and `describe_mongrelkv_capabilities` (also served at `GET /v1/mongrelkv/capabilities`).
 - **Safe server allowlist & cache isolation**: Per-request `mongrel_kv_page` fails closed unless `--mongrel-kv-dir` is set; uses single-pinned-`dirfd` `O_NOFOLLOW | O_DIRECTORY` + `O_NONBLOCK` + `fstat(S_ISREG)` loading to block path traversal, symlink escapes, and FIFOs; fails closed on thinking/reasoning controls; returns HTTP `400` on `MongrelKVError`; disables batching and never reads from or writes into `mlx_lm.server`'s shared `LRUPromptCache`.
 
-## License
+## License & Trademarks
 
-MIT
+- **Code:** Licensed under the **MIT License** ([`LICENSE`](LICENSE)).
+- **Trademarks:** **MongrelKV™** and **Mindfall™** are trademarks of VisorCraft (`https://visorcraft.com`). See [`TRADEMARKS.md`](TRADEMARKS.md) for permitted uses and restrictions.
