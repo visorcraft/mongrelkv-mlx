@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mongrelkv-mlx"
-version = "0.1.1"
+version = "0.1.2"
 description = "Mindfall MongrelKV (.mkkv v1/v2), MHSP, and CHSP cache hydration for stock mlx-lm on Apple Silicon"
 readme = "README.md"
 license = { text = "MIT" }
