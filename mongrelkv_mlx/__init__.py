@@ -2,7 +2,6 @@
 
 """Standalone Mindfall MongrelKV (.mkkv v1/v2), MHSP, and CHSP hydration for stock mlx-lm."""
 
-from .cli import generate_with_mongrelkv
 from .codec import (
     BASE_FINGERPRINT_FILENAME,
     BASE_FINGERPRINT_SCHEMA_V1,
@@ -22,6 +21,8 @@ from .codec import (
     HYBRID_STATE_PAGE_VERSION_V2,
     MAX_DECODED_BYTES,
     MAX_HYBRID_PAGE_BYTES,
+    MAX_MANIFEST_BYTES,
+    MAX_MODEL_SHARD_BYTES,
     MAX_MONGREL_KV_BLOB_BYTES,
     MHSP_FIXED_HEADER_BYTES,
     MHSP_INDEXER_RING_ENTRIES,
@@ -39,8 +40,10 @@ from .codec import (
     MKKV_V2_LAYER_DESC_BYTES,
     MKKV_VERSION_V1,
     MKKV_VERSION_V2,
+    MONGRELKV_SALT_PREFIX,
     SCOPE_LAYERS,
     SCOPE_TO_WIRE_ID,
+    STANDARD_SALT_ESCAPE_PREFIX,
     WIRE_ID_TO_SCOPE,
     CascadeAttnLayer,
     CascadeHeader,
@@ -58,6 +61,7 @@ from .codec import (
     MongrelKVIntegrityError,
     MongrelKVLayer,
     MongrelKVPage,
+    MongrelKVPageCache,
     MongrelKVSecurityError,
     MongrelKVValidationError,
     Qwen4GdnState,
@@ -73,6 +77,7 @@ from .codec import (
     compute_combined_page_checksum,
     compute_crc32,
     compute_mongrelkv_cache_key,
+    compute_prefix_cache_isolation_salt,
     compute_sha256_hex,
     compute_system_prompt_sha256,
     decode_hybrid_kv_tensor,
@@ -85,6 +90,8 @@ from .codec import (
     encode_mkkv_v1,
     encode_mkkv_v2,
     enforce_mongrel_kv_thinking_disabled,
+    escape_standard_cache_salt,
+    estimate_parsed_page_expanded_bytes,
     extract_chat_system_prompt,
     extract_chsp_page,
     extract_mhsp_page,
@@ -96,10 +103,15 @@ from .codec import (
     hydrate_prompt_cache,
     is_global_layer,
     load_mongrelkv_page,
+    load_trusted_local_mongrelkv_page,
+    match_tok_hist_prefix_le32,
+    pack_tok_hist_le32,
     parse_chsp,
     parse_mhsp,
     parse_mkkv,
     parse_mongrelkv_page,
+    parse_mongrelkv_page_metadata,
+    parse_strict_json_object,
     prepare_and_hydrate_prompt_cache,
     quantize_mkkv_tensor,
     quantize_recurrent_state,
@@ -111,18 +123,30 @@ from .codec import (
     sign_manifest_hmac,
     validate_hybrid_kv_bytes,
     validate_mkkv_tensor_bytes,
+    validate_recurrent_state_bytes,
+    verify_blob_digests,
     verify_crc32,
     verify_effective_system_prompt,
     verify_local_model_base_fingerprint,
     verify_manifest_hmac,
     verify_page_security,
+    warmup_mongrelkv_mlx,
 )
-from .server import (
-    MongrelKVAPIHandler,
-    MongrelKVArguments,
-    MongrelKVGenerationArguments,
-    MongrelKVResponseGenerator,
-)
+
+try:
+    from .cli import generate_with_mongrelkv
+    from .server import (
+        MongrelKVAPIHandler,
+        MongrelKVArguments,
+        MongrelKVGenerationArguments,
+        MongrelKVResponseGenerator,
+    )
+except ImportError:  # pragma: no cover - non-Apple CPU fallback without mlx/mlx-lm
+    generate_with_mongrelkv = None  # type: ignore[assignment]
+    MongrelKVAPIHandler = None  # type: ignore[assignment,misc]
+    MongrelKVArguments = None  # type: ignore[assignment,misc]
+    MongrelKVGenerationArguments = None  # type: ignore[assignment,misc]
+    MongrelKVResponseGenerator = None  # type: ignore[assignment,misc]
 
 __version__ = "0.1.1"
 
@@ -146,7 +170,11 @@ __all__ = [
     "HYBRID_STATE_PAGE_VERSION_V2",
     "MAX_DECODED_BYTES",
     "MAX_HYBRID_PAGE_BYTES",
+    "MAX_MANIFEST_BYTES",
+    "MAX_MODEL_SHARD_BYTES",
     "MAX_MONGREL_KV_BLOB_BYTES",
+    "MONGRELKV_SALT_PREFIX",
+    "STANDARD_SALT_ESCAPE_PREFIX",
     "MHSP_FIXED_HEADER_BYTES",
     "MHSP_INDEXER_RING_ENTRIES",
     "MHSP_LAYER_ROW_BYTES",
@@ -185,6 +213,7 @@ __all__ = [
     "MongrelKVIntegrityError",
     "MongrelKVLayer",
     "MongrelKVPage",
+    "MongrelKVPageCache",
     "MongrelKVResponseGenerator",
     "MongrelKVSecurityError",
     "MongrelKVValidationError",
@@ -201,6 +230,7 @@ __all__ = [
     "compute_combined_page_checksum",
     "compute_crc32",
     "compute_mongrelkv_cache_key",
+    "compute_prefix_cache_isolation_salt",
     "compute_sha256_hex",
     "compute_system_prompt_sha256",
     "decode_hybrid_kv_tensor",
@@ -213,6 +243,8 @@ __all__ = [
     "encode_mkkv_v1",
     "encode_mkkv_v2",
     "enforce_mongrel_kv_thinking_disabled",
+    "escape_standard_cache_salt",
+    "estimate_parsed_page_expanded_bytes",
     "extract_chat_system_prompt",
     "extract_chsp_page",
     "extract_mhsp_page",
@@ -225,10 +257,15 @@ __all__ = [
     "hydrate_prompt_cache",
     "is_global_layer",
     "load_mongrelkv_page",
+    "load_trusted_local_mongrelkv_page",
+    "match_tok_hist_prefix_le32",
+    "pack_tok_hist_le32",
     "parse_chsp",
     "parse_mhsp",
     "parse_mkkv",
     "parse_mongrelkv_page",
+    "parse_mongrelkv_page_metadata",
+    "parse_strict_json_object",
     "prepare_and_hydrate_prompt_cache",
     "quantize_mkkv_tensor",
     "quantize_recurrent_state",
@@ -240,9 +277,12 @@ __all__ = [
     "sign_manifest_hmac",
     "validate_hybrid_kv_bytes",
     "validate_mkkv_tensor_bytes",
+    "validate_recurrent_state_bytes",
+    "verify_blob_digests",
     "verify_crc32",
     "verify_effective_system_prompt",
     "verify_local_model_base_fingerprint",
     "verify_manifest_hmac",
     "verify_page_security",
+    "warmup_mongrelkv_mlx",
 ]

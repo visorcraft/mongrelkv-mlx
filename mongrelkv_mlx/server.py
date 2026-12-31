@@ -10,7 +10,7 @@ import logging
 from dataclasses import dataclass
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Optional, Sequence, Union
 
 import mlx.core as mx
 from mlx_lm.generate import (
@@ -35,18 +35,23 @@ from mlx_lm.server import (
 from mlx_lm.utils import _parse_size, maybe_set_recommended_wired_limit
 
 from .codec import (
+    DEFAULT_HYDRATED_CACHE_MAX_BYTES,
+    DEFAULT_HYDRATED_CACHE_MAX_ENTRIES,
     MongrelKVCompatibilityError,
     MongrelKVError,
     MongrelKVPage,
+    MongrelKVPageCache,
+    _normalize_hex_digest,
+    _parse_expected_crc32,
     _read_bounded_regular_file,
     describe_mongrelkv_capabilities,
     enforce_mongrel_kv_thinking_disabled,
     extract_chat_system_prompt,
-    load_mongrelkv_page,
     prepare_and_hydrate_prompt_cache,
     resolve_mongrelkv_page_path,
     verify_effective_system_prompt,
     verify_local_model_base_fingerprint,
+    warmup_mongrelkv_mlx,
 )
 
 
@@ -57,6 +62,9 @@ class MongrelKVArguments:
     system_prompt_sha256: Optional[str] = None
     base_fingerprint: Optional[str] = None
     from_request: bool = False
+    expected_crc32: Optional[Union[int, str]] = None
+    expected_sha256: Optional[str] = None
+    tenant_id: str = ""
 
 
 @dataclass
@@ -66,6 +74,44 @@ class MongrelKVGenerationArguments(GenerationArguments):
 
 class MongrelKVResponseGenerator(ResponseGenerator):
     """Stock `ResponseGenerator` subclass adding isolated MongrelKV page hydration."""
+
+    def _get_mongrel_kv_cache(self) -> MongrelKVPageCache:
+        cache = getattr(self, "_mongrel_kv_cache", None)
+        if cache is None:
+            cli = getattr(self, "cli_args", None)
+            cache = MongrelKVPageCache(
+                immutable_page_cache=bool(
+                    getattr(cli, "mongrel_kv_immutable_page_cache", False)
+                ),
+                hydrated_cache_max_bytes=int(
+                    getattr(
+                        cli,
+                        "mongrel_kv_hydrated_cache_bytes",
+                        DEFAULT_HYDRATED_CACHE_MAX_BYTES,
+                    )
+                ),
+                hydrated_cache_max_entries=int(
+                    getattr(
+                        cli,
+                        "mongrel_kv_hydrated_cache_entries",
+                        DEFAULT_HYDRATED_CACHE_MAX_ENTRIES,
+                    )
+                ),
+            )
+            self._mongrel_kv_cache = cache
+        return cache
+
+    def invalidate_mongrel_kv_caches(self) -> None:
+        """Clear all MongrelKV verification, immutable path, and hydrated MLX caches."""
+        self._get_mongrel_kv_cache().clear()
+
+    def invalidate_immutable_page_cache(self) -> int:
+        """Invalidate the opt-in immutable path cache generation."""
+        return self._get_mongrel_kv_cache().invalidate_immutable_page_cache()
+
+    def invalidate_hydrated_cache(self) -> int:
+        """Invalidate the tenant-isolated hydrated MLX array cache generation."""
+        return self._get_mongrel_kv_cache().invalidate_hydrated_cache()
 
     def _is_batchable(self, args: Any) -> bool:
         return super()._is_batchable(args) and getattr(args, "mongrel_kv", None) is None
@@ -140,14 +186,41 @@ class MongrelKVResponseGenerator(ResponseGenerator):
                 if hmac_key_file
                 else None
             )
-            loaded_page = load_mongrelkv_page(
+            effective_crc32 = (
+                mongrel_kv.expected_crc32
+                if mongrel_kv.expected_crc32 is not None
+                else getattr(self.cli_args, "mongrel_kv_crc32", None)
+            )
+            effective_sha256 = (
+                mongrel_kv.expected_sha256
+                if mongrel_kv.expected_sha256 is not None
+                else getattr(self.cli_args, "mongrel_kv_sha256", None)
+            )
+            page_cache = self._get_mongrel_kv_cache()
+            effective_allowed_dir = allowed_dir if mongrel_kv.from_request else None
+            summary, raw_blob, policy_digest = page_cache.load_verified_summary(
                 mongrel_kv.page,
-                allowed_dir=allowed_dir if mongrel_kv.from_request else None,
+                tenant_id=mongrel_kv.tenant_id,
+                allowed_dir=effective_allowed_dir,
+                expected_crc32=effective_crc32,
+                expected_sha256=effective_sha256,
                 expected_system_prompt_sha256=mongrel_kv.system_prompt_sha256,
                 expected_base_fingerprint=mongrel_kv.base_fingerprint,
+                expected_model_fingerprint=getattr(
+                    self.cli_args, "mongrel_kv_model_fingerprint", None
+                ),
+                expected_tokenizer_fingerprint=getattr(
+                    self.cli_args, "mongrel_kv_tokenizer_fingerprint", None
+                ),
+                expected_adapter_fingerprint=getattr(
+                    self.cli_args, "mongrel_kv_adapter_fingerprint", None
+                ),
+                expected_prefix_token_sha256=getattr(
+                    self.cli_args, "mongrel_kv_prefix_token_sha256", None
+                ),
                 hmac_key=hmac_key,
-                decode_tensors=False,
             )
+            loaded_page = summary.to_loaded_page()
             if req.request_type != "chat" and (
                 loaded_page.system_prompt_sha256 is not None
                 or mongrel_kv.system_prompt_sha256 is not None
@@ -179,6 +252,18 @@ class MongrelKVResponseGenerator(ResponseGenerator):
                 fallback_model_path=getattr(self.cli_args, "model", None),
             )
 
+            raw_blob_loader = (
+                (
+                    lambda: page_cache.load_pinned_blob(
+                        mongrel_kv.page,
+                        summary,
+                        allowed_dir=effective_allowed_dir,
+                    )
+                )
+                if raw_blob is None
+                else None
+            )
+
             with mx.stream(stream):
                 cache, continuation_prompt, _ = prepare_and_hydrate_prompt_cache(
                     model,
@@ -186,6 +271,12 @@ class MongrelKVResponseGenerator(ResponseGenerator):
                     loaded_page,
                     pos_offset=mongrel_kv.pos_offset,
                     prefill_step_size=self.cli_args.prefill_step_size,
+                    page_cache=page_cache,
+                    raw_blob=raw_blob,
+                    raw_blob_loader=raw_blob_loader,
+                    tenant_id=mongrel_kv.tenant_id,
+                    policy_digest=policy_digest,
+                    model_key=model_key,
                 )
 
             ctx = GenerationContext(
@@ -312,11 +403,16 @@ class MongrelKVAPIHandler(APIHandler):
         default_page = getattr(cli_args, "mongrel_kv_page", None)
         server_sys_sha = getattr(cli_args, "mongrel_kv_system_prompt_sha256", None)
         server_base_fp = getattr(cli_args, "mongrel_kv_base_fingerprint", None)
+        server_crc32 = getattr(cli_args, "mongrel_kv_crc32", None)
+        server_sha256 = getattr(cli_args, "mongrel_kv_sha256", None)
 
         req_page = self.body.get("mongrel_kv_page")
         req_offset = self.body.get("mongrel_kv_pos_offset")
         req_sys_sha = self.body.get("mongrel_kv_system_prompt_sha256")
         req_base_fp = self.body.get("mongrel_kv_base_fingerprint")
+        req_crc32 = self.body.get("mongrel_kv_crc32")
+        req_sha256 = self.body.get("mongrel_kv_sha256")
+        req_tenant_id = self.body.get("mongrel_kv_tenant_id")
 
         if req_page is not None:
             if not isinstance(req_page, str) or not req_page.strip():
@@ -339,10 +435,14 @@ class MongrelKVAPIHandler(APIHandler):
                 req_offset is not None
                 or req_sys_sha is not None
                 or req_base_fp is not None
+                or req_crc32 is not None
+                or req_sha256 is not None
+                or req_tenant_id is not None
             ):
                 raise ValueError(
-                    "mongrel_kv_pos_offset, mongrel_kv_system_prompt_sha256, and "
-                    "mongrel_kv_base_fingerprint require mongrel_kv_page"
+                    "mongrel_kv_pos_offset, mongrel_kv_system_prompt_sha256, "
+                    "mongrel_kv_base_fingerprint, mongrel_kv_crc32, mongrel_kv_sha256, "
+                    "and mongrel_kv_tenant_id require mongrel_kv_page"
                 )
             self.mongrel_kv_args = None
             return
@@ -390,6 +490,47 @@ class MongrelKVAPIHandler(APIHandler):
         else:
             effective_base_fp = server_base_fp
 
+        effective_crc32: Optional[int] = None
+        if server_crc32 is not None:
+            try:
+                effective_crc32 = _parse_expected_crc32(server_crc32)
+            except MongrelKVError as e:
+                raise ValueError(f"Invalid server --mongrel-kv-crc32: {e}") from e
+        if req_crc32 is not None:
+            try:
+                parsed_req_crc = _parse_expected_crc32(req_crc32)
+            except MongrelKVError as e:
+                raise ValueError(f"Invalid mongrel_kv_crc32: {e}") from e
+            if effective_crc32 is not None and parsed_req_crc != effective_crc32:
+                raise ValueError("mongrel_kv_crc32 conflicts with server policy")
+            effective_crc32 = parsed_req_crc
+
+        effective_sha256: Optional[str] = None
+        if server_sha256 is not None:
+            try:
+                effective_sha256 = _normalize_hex_digest(
+                    server_sha256, "server --mongrel-kv-sha256"
+                )
+            except MongrelKVError as e:
+                raise ValueError(str(e)) from e
+        if req_sha256 is not None:
+            try:
+                parsed_req_sha = _normalize_hex_digest(
+                    req_sha256, "mongrel_kv_sha256"
+                )
+            except MongrelKVError as e:
+                raise ValueError(str(e)) from e
+            if effective_sha256 is not None and parsed_req_sha != effective_sha256:
+                raise ValueError("mongrel_kv_sha256 conflicts with server policy")
+            effective_sha256 = parsed_req_sha
+
+        if req_tenant_id is not None:
+            if not isinstance(req_tenant_id, str):
+                raise ValueError("mongrel_kv_tenant_id must be a string")
+            tenant_id = req_tenant_id
+        else:
+            tenant_id = ""
+
         try:
             body_obj = getattr(self, "body", None)
             enforce_mongrel_kv_thinking_disabled(
@@ -410,6 +551,9 @@ class MongrelKVAPIHandler(APIHandler):
             system_prompt_sha256=effective_sys_sha,
             base_fingerprint=effective_base_fp,
             from_request=from_request,
+            expected_crc32=effective_crc32,
+            expected_sha256=effective_sha256,
+            tenant_id=tenant_id,
         )
 
     def do_GET(self):
@@ -642,6 +786,63 @@ def setup_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional path to a regular file holding the HMAC-SHA256 key for sidecar manifests.",
     )
+    parser.add_argument(
+        "--mongrel-kv-model-fingerprint",
+        type=str,
+        default=None,
+        help="Expected model fingerprint enforced on hybrid/manifest pages.",
+    )
+    parser.add_argument(
+        "--mongrel-kv-tokenizer-fingerprint",
+        type=str,
+        default=None,
+        help="Expected tokenizer fingerprint enforced on hybrid/manifest pages.",
+    )
+    parser.add_argument(
+        "--mongrel-kv-adapter-fingerprint",
+        type=str,
+        default=None,
+        help="Expected adapter fingerprint enforced on hybrid/manifest pages.",
+    )
+    parser.add_argument(
+        "--mongrel-kv-prefix-token-sha256",
+        type=str,
+        default=None,
+        help="Expected prefix_token_sha256 enforced on hybrid/manifest pages.",
+    )
+    parser.add_argument(
+        "--mongrel-kv-crc32",
+        type=str,
+        default=None,
+        help="Expected unsigned 32-bit CRC32 hex/int digest pinned for MongrelKV pages.",
+    )
+    parser.add_argument(
+        "--mongrel-kv-sha256",
+        type=str,
+        default=None,
+        help="Expected 64-char hex SHA-256 digest pinned for MongrelKV pages.",
+    )
+    parser.add_argument(
+        "--mongrel-kv-immutable-page-cache",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in immutable page path cache (disabled by default). Enable ONLY when "
+            "the MongrelKV page directory is content-addressed or strictly immutable."
+        ),
+    )
+    parser.add_argument(
+        "--mongrel-kv-hydrated-cache-bytes",
+        type=int,
+        default=DEFAULT_HYDRATED_CACHE_MAX_BYTES,
+        help="Maximum byte budget for tenant-isolated hydrated MLX page cache.",
+    )
+    parser.add_argument(
+        "--mongrel-kv-hydrated-cache-entries",
+        type=int,
+        default=DEFAULT_HYDRATED_CACHE_MAX_ENTRIES,
+        help="Maximum entry count for tenant-isolated hydrated MLX page cache.",
+    )
     return parser
 
 
@@ -653,6 +854,7 @@ def run(
     handler_class=MongrelKVAPIHandler,
 ) -> None:
     group = mx.distributed.init()
+    warmup_mongrelkv_mlx()
     prompt_cache = LRUPromptCache(model_provider.cli_args.prompt_cache_size)
     response_generator = MongrelKVResponseGenerator(model_provider, prompt_cache)
     if group.rank() == 0:
