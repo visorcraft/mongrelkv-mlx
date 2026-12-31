@@ -1360,7 +1360,7 @@ class TestStandaloneMongrelKVMlxPackaging(unittest.TestCase):
         # Public package exports work cleanly without any mlx_lm modifications.
         import mongrelkv_mlx
 
-        self.assertEqual(mongrelkv_mlx.__version__, "0.1.0")
+        self.assertEqual(mongrelkv_mlx.__version__, "0.1.1")
 
     def test_standalone_cli_parser_and_generate_with_mongrelkv(self):
         parser = setup_generate_arg_parser()
