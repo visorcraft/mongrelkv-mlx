@@ -2916,6 +2916,323 @@ class TestStandaloneMongrelKVMlxPackaging(unittest.TestCase):
             np.asarray(mx.array(ref_v).astype(mx.float16).astype(mx.float32)),
         )
 
+    def test_generic_global_scope8_gemma4_30l_60l_e2b_pure_gqa_and_coverage_guards(self):
+        from mongrelkv_mlx import (
+            MKKV_MAX_GENERIC_LAYERS,
+            MKKV_V1_LAYER_DESC_BYTES,
+            MKKV_V2_LAYER_DESC_BYTES,
+            SCOPE_TO_WIRE_ID,
+            WIRE_ID_TO_SCOPE,
+            scope_has_local_layers,
+        )
+
+        self.assertEqual(SCOPE_TO_WIRE_ID["generic_global"], 8)
+        self.assertEqual(WIRE_ID_TO_SCOPE[8], "generic_global")
+        self.assertEqual(MKKV_MAX_GENERIC_LAYERS, 64)
+        self.assertFalse(scope_has_local_layers("generic_global"))
+
+        def _make_gemma4(
+            *,
+            num_layers: int,
+            global_lids: tuple[int, ...],
+            n_global_kv: int,
+            global_hd: int = 512,
+            num_shared: int = 0,
+            k_eq_v: bool = True,
+        ):
+            args = gemma4_text.ModelArgs(
+                model_type="gemma4_text",
+                hidden_size=16,
+                num_hidden_layers=num_layers,
+                intermediate_size=32,
+                num_attention_heads=4,
+                head_dim=32,
+                global_head_dim=global_hd,
+                num_key_value_heads=4,
+                num_global_key_value_heads=n_global_kv,
+                attention_k_eq_v=k_eq_v,
+                sliding_window=8,
+                vocab_size=64,
+                layer_types=[
+                    "full_attention" if i in global_lids else "sliding_attention"
+                    for i in range(num_layers)
+                ],
+                num_kv_shared_layers=num_shared,
+                rope_parameters={
+                    "sliding_attention": {"rope_theta": 10000.0, "type": "default"},
+                    "full_attention": {
+                        "rope_theta": 1_000_000.0,
+                        "partial_rotary_factor": 0.25,
+                        "type": "proportional",
+                    },
+                },
+            )
+            return gemma4_text.Model(args)
+
+        # 1. Gemma 4 30L (gemma-4-26B-A4B): global [5,11,17,23,29], 2 KV heads, 512 dim
+        lids30 = (5, 11, 17, 23, 29)
+        m30 = _make_gemma4(
+            num_layers=30, global_lids=lids30, n_global_kv=2, global_hd=512
+        )
+        caps30 = describe_mongrelkv_capabilities(m30)
+        self.assertTrue(caps30.supports_mkkv)
+        self.assertEqual(caps30.arch_family, "gemma4")
+        self.assertEqual(caps30.global_layers, lids30)
+        self.assertEqual(caps30.supported_mkkv_scopes, ("generic_global",))
+
+        c30_src = m30.make_cache()
+        _ = m30(mx.array([[1, 2, 3, 4]], dtype=mx.int32), cache=c30_src)
+        mx.eval([c.state for c in c30_src])
+
+        # Extracting incomplete Bolt scope on 30L MUST fail closed.
+        with self.assertRaises(MongrelKVCompatibilityError):
+            extract_mkkv_page(m30, c30_src, scope="fa_5_11_17_23")
+        with self.assertRaises(MongrelKVValidationError):
+            extract_mkkv_page(
+                m30, c30_src, scope="generic_global", strict_bolt_geometry=True
+            )
+
+        blob30_v2 = extract_mongrelkv_page(m30, c30_src, version=2)
+        self.assertEqual(blob30_v2[6], 8)
+        p30 = parse_mkkv(blob30_v2)
+        self.assertEqual(p30.scope, "generic_global")
+        self.assertEqual(p30.layer_ids, lids30)
+        self.assertEqual(p30.n_kv_heads, 2)
+        self.assertFalse(p30.has_local_layers)
+        self.assertTrue(all(lv.is_global and lv.head_dim == 512 for lv in p30.layers))
+        self.assertEqual(p30.layers[-1].quant, KvQuantKind.INT8_G32)
+        self.assertEqual(p30.layers[0].quant, KvQuantKind.INT4_G32)
+
+        # Hydrate at pos_offset=0 AND pos_offset=2 (RoPE rebase) and run real MLX forward pass.
+        c30_dst = m30.make_cache()
+        res30 = hydrate_prompt_cache(m30, c30_dst, parse_mkkv(blob30_v2, decode_tensors=False))
+        self.assertEqual(res30.populated_layers, lids30)
+        self.assertEqual(len(res30.untouched_swa_layers), 25)
+        logits30 = m30(mx.array([[5, 6]], dtype=mx.int32), cache=c30_dst)
+        mx.eval(logits30)
+        self.assertTrue(bool(mx.all(mx.isfinite(logits30)).item()))
+
+        c30_off, cont30, res30_off = prepare_and_hydrate_prompt_cache(
+            m30, [7, 8, 9, 10], p30, pos_offset=2
+        )
+        self.assertEqual(cont30, [9, 10])
+        self.assertEqual(res30_off.pos_offset, 2)
+        self.assertEqual(c30_off[29].offset, 6)
+        logits30_off = m30(mx.array([cont30], dtype=mx.int32), cache=c30_off)
+        mx.eval(logits30_off)
+        self.assertTrue(bool(mx.all(mx.isfinite(logits30_off)).item()))
+
+        # CRITICAL §7: Bolt 24L fa_5_11_17_23 MUST be rejected on Gemma 4 30L (even with allow_partial_layer_type_mismatch=True)!
+        rng = np.random.default_rng(108)
+        bolt_layers = {
+            lid: (
+                rng.normal(0.0, 0.2, size=(2, 2, 512)).astype(np.float32),
+                rng.normal(0.0, 0.2, size=(2, 2, 512)).astype(np.float32),
+            )
+            for lid in (5, 11, 17, 23)
+        }
+        bolt_page = parse_mkkv(
+            encode_mkkv_v1(
+                scope="fa_5_11_17_23",
+                quant=KvQuantKind.BF16,
+                n_tokens=2,
+                n_kv_heads=2,
+                layers_kv=bolt_layers,
+                strict_bolt_geometry=True,
+            )
+        )
+        c30_guard = m30.make_cache()
+        with self.assertRaises(MongrelKVCompatibilityError):
+            hydrate_prompt_cache(m30, c30_guard, bolt_page)
+        with self.assertRaises(MongrelKVCompatibilityError):
+            hydrate_prompt_cache(
+                m30, c30_guard, bolt_page, allow_partial_layer_type_mismatch=True
+            )
+        for lid in lids30:
+            self.assertEqual(c30_guard[lid].offset, 0)
+
+        # 2. Gemma 4 60L (gemma-4-31B): global [5,11,17,23,29,35,41,47,53,59], 4 KV heads, 512 dim
+        lids60 = (5, 11, 17, 23, 29, 35, 41, 47, 53, 59)
+        m60 = _make_gemma4(
+            num_layers=60, global_lids=lids60, n_global_kv=4, global_hd=512
+        )
+        caps60 = describe_mongrelkv_capabilities(m60)
+        self.assertTrue(caps60.supports_mkkv)
+        self.assertEqual(caps60.global_layers, lids60)
+        self.assertEqual(caps60.supported_mkkv_scopes, ("generic_global",))
+
+        c60_src = m60.make_cache()
+        _ = m60(mx.array([[1, 2, 3]], dtype=mx.int32), cache=c60_src)
+        mx.eval([c.state for c in c60_src])
+        blob60_v2 = extract_mkkv_page(m60, c60_src, version=2)
+        self.assertEqual(blob60_v2[6], 8)
+        p60 = parse_mkkv(blob60_v2)
+        self.assertEqual(p60.scope, "generic_global")
+        self.assertEqual(p60.layer_ids, lids60)
+        self.assertEqual(p60.n_kv_heads, 4)
+
+        c60_dst = m60.make_cache()
+        res60 = hydrate_prompt_cache(m60, c60_dst, p60)
+        self.assertEqual(res60.populated_layers, lids60)
+        self.assertEqual(len(res60.untouched_swa_layers), 50)
+        logits60 = m60(mx.array([[4]], dtype=mx.int32), cache=c60_dst)
+        mx.eval(logits60)
+        self.assertTrue(bool(mx.all(mx.isfinite(logits60)).item()))
+
+        # CRITICAL §7: Bolt 24L fa_5_11_17_23 (4L) AND partial generic_global (5L) MUST fail closed on 60L!
+        c60_guard = m60.make_cache()
+        bolt4_4h = parse_mkkv(
+            encode_mkkv_v1(
+                scope="fa_5_11_17_23",
+                quant=KvQuantKind.BF16,
+                n_tokens=2,
+                n_kv_heads=4,
+                layers_kv={
+                    lid: (
+                        np.zeros((2, 4, 512), dtype=np.float32),
+                        np.zeros((2, 4, 512), dtype=np.float32),
+                    )
+                    for lid in (5, 11, 17, 23)
+                },
+            )
+        )
+        with self.assertRaises(MongrelKVCompatibilityError):
+            hydrate_prompt_cache(m60, c60_guard, bolt4_4h)
+        with self.assertRaises(MongrelKVCompatibilityError):
+            hydrate_prompt_cache(
+                m60, c60_guard, bolt4_4h, allow_partial_layer_type_mismatch=True
+            )
+        partial5_4h = parse_mkkv(
+            encode_mkkv_v1(
+                scope="generic_global",
+                quant=KvQuantKind.BF16,
+                n_tokens=2,
+                n_kv_heads=4,
+                layers_kv={
+                    lid: (
+                        np.zeros((2, 4, 512), dtype=np.float32),
+                        np.zeros((2, 4, 512), dtype=np.float32),
+                    )
+                    for lid in lids30
+                },
+            )
+        )
+        with self.assertRaises(MongrelKVCompatibilityError):
+            hydrate_prompt_cache(m60, c60_guard, partial5_4h)
+
+        # 3. Gemma 4 E2B: 35L with 20 KV-shared layers -> 15 KV-owning layers, global [4, 9, 14]
+        lids_e2b = (4, 9, 14)
+        m_e2b = _make_gemma4(
+            num_layers=35,
+            global_lids=(4, 9, 14, 19, 24, 29, 34),
+            n_global_kv=2,
+            global_hd=64,
+            num_shared=20,
+            k_eq_v=False,
+        )
+        caps_e2b = describe_mongrelkv_capabilities(m_e2b)
+        self.assertTrue(caps_e2b.supports_mkkv)
+        self.assertEqual(caps_e2b.concrete_layers, 15)
+        self.assertEqual(caps_e2b.global_layers, lids_e2b)
+        self.assertEqual(caps_e2b.supported_mkkv_scopes, ("generic_global",))
+        c_e2b = m_e2b.make_cache()
+        _ = m_e2b(mx.array([[1, 2]], dtype=mx.int32), cache=c_e2b)
+        mx.eval([c.state for c in c_e2b])
+        p_e2b = parse_mkkv(extract_mkkv_page(m_e2b, c_e2b, version=1, quant=KvQuantKind.BF16))
+        self.assertEqual(p_e2b.scope, "generic_global")
+        self.assertEqual(p_e2b.layer_ids, lids_e2b)
+        c_e2b_dst = m_e2b.make_cache()
+        res_e2b = hydrate_prompt_cache(m_e2b, c_e2b_dst, p_e2b)
+        self.assertEqual(res_e2b.populated_layers, lids_e2b)
+        self.assertEqual(len(res_e2b.untouched_swa_layers), 12)
+
+        # 4. Pure-GQA model (4 all-global layers [0, 1, 2, 3], no layer_type attr)
+        gqa_layers = [
+            SimpleNamespace(
+                self_attn=SimpleNamespace(n_kv_heads=2, head_dim=64, is_sliding=False)
+            )
+            for _ in range(4)
+        ]
+        gqa_model = SimpleNamespace(model_type="llama", layers=gqa_layers, args=SimpleNamespace())
+        caps_gqa = describe_mongrelkv_capabilities(gqa_model)
+        self.assertEqual(caps_gqa.arch_family, "standard_transformer")
+        self.assertTrue(caps_gqa.supports_mkkv)
+        self.assertEqual(caps_gqa.global_layers, (0, 1, 2, 3))
+        self.assertEqual(caps_gqa.supported_mkkv_scopes, ("generic_global",))
+        gqa_src = [KVCache() for _ in range(4)]
+        for lid in range(4):
+            k_mx = mx.array(rng.normal(0.0, 0.2, size=(1, 2, 3, 64)), dtype=mx.float32)
+            v_mx = mx.array(rng.normal(0.0, 0.2, size=(1, 2, 3, 64)), dtype=mx.float32)
+            gqa_src[lid].update_and_fetch(k_mx, v_mx)
+        mx.eval([c.state for c in gqa_src])
+        p_gqa = parse_mkkv(extract_mkkv_page(gqa_model, gqa_src, version=2))
+        self.assertEqual(p_gqa.scope, "generic_global")
+        self.assertEqual(p_gqa.layer_ids, (0, 1, 2, 3))
+        gqa_dst = [KVCache() for _ in range(4)]
+        res_gqa = hydrate_prompt_cache(gqa_model, gqa_dst, p_gqa)
+        self.assertEqual(res_gqa.populated_layers, (0, 1, 2, 3))
+        # Incomplete pure-GQA (missing layer 3) fails closed
+        p_gqa_partial = parse_mkkv(
+            encode_mkkv_v1(
+                scope="generic_global",
+                quant=KvQuantKind.BF16,
+                n_tokens=2,
+                n_kv_heads=2,
+                layers_kv={
+                    lid: (
+                        np.zeros((2, 2, 64), dtype=np.float32),
+                        np.zeros((2, 2, 64), dtype=np.float32),
+                    )
+                    for lid in (0, 1, 2)
+                },
+            )
+        )
+        with self.assertRaises(MongrelKVCompatibilityError):
+            hydrate_prompt_cache(gqa_model, [KVCache() for _ in range(4)], p_gqa_partial)
+
+        # 5. Wire negative checks: strict_bolt_geometry, unsorted, duplicate, v1 is_global=0, n_layers=0/65, scope=99/255
+        with self.assertRaises(MongrelKVValidationError):
+            parse_mkkv(blob30_v2, strict_bolt_geometry=True)
+        v1_blob30 = extract_mkkv_page(m30, c30_src, version=1, quant=KvQuantKind.BF16)
+        with self.assertRaises(MongrelKVValidationError):
+            parse_mkkv(v1_blob30, strict_bolt_geometry=True)
+        mut_glob0 = bytearray(v1_blob30)
+        mut_glob0[MKKV_HEADER_BYTES + 4] = 0
+        with self.assertRaises(MongrelKVValidationError):
+            parse_mkkv(bytes(mut_glob0))
+
+        l1_v1_off = MKKV_HEADER_BYTES + MKKV_V1_LAYER_DESC_BYTES + 2 * (4 * 2 * 512 * 2)
+        mut_dup = bytearray(v1_blob30)
+        struct.pack_into("<H", mut_dup, l1_v1_off, 5)
+        with self.assertRaises(MongrelKVValidationError):
+            parse_mkkv(bytes(mut_dup))
+        mut_unsorted = bytearray(v1_blob30)
+        struct.pack_into("<H", mut_unsorted, l1_v1_off, 2)
+        with self.assertRaises(MongrelKVValidationError):
+            parse_mkkv(bytes(mut_unsorted))
+
+        l1_v2_off = (
+            MKKV_HEADER_BYTES
+            + MKKV_V2_LAYER_DESC_BYTES
+            + 2 * (4 * 2 * 512 // 2)
+            + 2 * ((4 * 2 * 512 // 32) * 2)
+        )
+        mut_v2_dup = bytearray(blob30_v2)
+        struct.pack_into("<H", mut_v2_dup, l1_v2_off, 5)
+        with self.assertRaises(MongrelKVValidationError):
+            parse_mkkv(bytes(mut_v2_dup))
+
+        for bad_n in (0, 65):
+            mut_n = bytearray(blob30_v2)
+            struct.pack_into("<H", mut_n, 16, bad_n)
+            with self.assertRaises(MongrelKVValidationError):
+                parse_mkkv(bytes(mut_n))
+        for bad_s in (99, 255):
+            mut_s = bytearray(blob30_v2)
+            mut_s[6] = bad_s
+            with self.assertRaises(MongrelKVValidationError):
+                parse_mkkv(bytes(mut_s))
+
 
 if __name__ == "__main__":
     unittest.main()
