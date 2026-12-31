@@ -146,6 +146,7 @@ class MongrelKVResponseGenerator(ResponseGenerator):
                 expected_system_prompt_sha256=mongrel_kv.system_prompt_sha256,
                 expected_base_fingerprint=mongrel_kv.base_fingerprint,
                 hmac_key=hmac_key,
+                decode_tensors=False,
             )
             if req.request_type != "chat" and (
                 loaded_page.system_prompt_sha256 is not None

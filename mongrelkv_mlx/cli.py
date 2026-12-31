@@ -106,6 +106,7 @@ def generate_with_mongrelkv(
         expected_base_fingerprint=expected_base_fingerprint,
         hmac_key=hmac_key,
         strict_bolt_geometry=strict_bolt_geometry,
+        decode_tensors=False,
     )
     if prompt_cache is None:
         if pos_offset > 0:
@@ -196,6 +197,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             expected_system_prompt_sha256=args.mongrel_kv_system_prompt_sha256,
             expected_base_fingerprint=args.mongrel_kv_base_fingerprint,
             hmac_key=hmac_key,
+            decode_tensors=False,
         )
         verify_effective_system_prompt(
             loaded_mongrel_kv,
