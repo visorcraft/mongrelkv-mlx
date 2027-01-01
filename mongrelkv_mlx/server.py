@@ -83,6 +83,9 @@ class MongrelKVResponseGenerator(ResponseGenerator):
                 immutable_page_cache=bool(
                     getattr(cli, "mongrel_kv_immutable_page_cache", False)
                 ),
+                strict_disk_reverify=getattr(
+                    cli, "mongrel_kv_strict_disk_reverify", None
+                ),
                 hydrated_cache_max_bytes=int(
                     getattr(
                         cli,
@@ -108,6 +111,10 @@ class MongrelKVResponseGenerator(ResponseGenerator):
     def invalidate_immutable_page_cache(self) -> int:
         """Invalidate the opt-in immutable path cache generation."""
         return self._get_mongrel_kv_cache().invalidate_immutable_page_cache()
+
+    def invalidate_path_meta_cache(self) -> int:
+        """Invalidate the stat-verified path-metadata cache generation."""
+        return self._get_mongrel_kv_cache().invalidate_path_meta_cache()
 
     def invalidate_hydrated_cache(self) -> int:
         """Invalidate the tenant-isolated hydrated MLX array cache generation."""
@@ -829,6 +836,15 @@ def setup_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Opt-in immutable page path cache (disabled by default). Enable ONLY when "
             "the MongrelKV page directory is content-addressed or strictly immutable."
+        ),
+    )
+    parser.add_argument(
+        "--mongrel-kv-strict-disk-reverify",
+        action="store_true",
+        default=None,
+        help=(
+            "Force full disk re-read and SHA-256/CRC32 re-verification on every request "
+            "(disables the stat-verified hydrated-first fast path; env: MONGRELKV_STRICT_DISK_REVERIFY=1)."
         ),
     )
     parser.add_argument(
