@@ -4470,13 +4470,28 @@ class TestStandaloneMongrelKVMlxPackaging(unittest.TestCase):
             loaded_4k = load_mongrelkv_page(p4k, decode_tensors=False)
             self.assertEqual(loaded_4k.page.n_tokens, 4004)
 
+            import re
+
             with self.assertRaises(MongrelKVValidationError) as ctx_old:
                 load_mongrelkv_page(
                     p4k, decode_tensors=False, max_decoded_bytes=256 * 1024 * 1024
                 )
-            self.assertIn("328007680", str(ctx_old.exception))
-            self.assertIn("MONGRELKV_MAX_DECODED_BYTES", str(ctx_old.exception))
-            self.assertIn("max_decoded_bytes=", str(ctx_old.exception))
+            msg_old = str(ctx_old.exception)
+            self.assertNotIn("328007680", msg_old)
+            m_dec = re.search(
+                r"set MONGRELKV_MAX_DECODED_BYTES to at least (\d+) or pass max_decoded_bytes=(\d+)",
+                msg_old,
+            )
+            self.assertIsNotNone(m_dec, msg_old)
+            assert m_dec is not None
+            self.assertEqual(int(m_dec.group(1)), expected_4k_fp32)
+            self.assertEqual(int(m_dec.group(2)), expected_4k_fp32)
+            with patch.dict(
+                os.environ, {"MONGRELKV_MAX_DECODED_BYTES": m_dec.group(1)}
+            ):
+                self.assertEqual(
+                    load_mongrelkv_page(p4k, decode_tensors=False).page.n_tokens, 4004
+                )
 
             with patch.dict(
                 os.environ, {"MONGRELKV_MAX_DECODED_BYTES": str(256 * 1024 * 1024)}
@@ -4494,8 +4509,18 @@ class TestStandaloneMongrelKVMlxPackaging(unittest.TestCase):
                 load_mongrelkv_page(
                     p4k, decode_tensors=False, max_blob_bytes=len(g4_4k_blob) - 1
                 )
-            self.assertIn("MONGRELKV_MAX_BLOB_BYTES", str(ctx_blob.exception))
-            self.assertIn("max_blob_bytes=", str(ctx_blob.exception))
+            m_blob = re.search(
+                r"set MONGRELKV_MAX_BLOB_BYTES to at least (\d+) or pass max_blob_bytes=(\d+)",
+                str(ctx_blob.exception),
+            )
+            self.assertIsNotNone(m_blob, str(ctx_blob.exception))
+            assert m_blob is not None
+            self.assertEqual(int(m_blob.group(1)), len(g4_4k_blob))
+            self.assertEqual(int(m_blob.group(2)), len(g4_4k_blob))
+            with patch.dict(os.environ, {"MONGRELKV_MAX_BLOB_BYTES": m_blob.group(1)}):
+                self.assertEqual(
+                    load_mongrelkv_page(p4k, decode_tensors=False).page.n_tokens, 4004
+                )
 
             with patch.dict(
                 os.environ, {"MONGRELKV_MAX_BLOB_BYTES": str(len(g4_4k_blob) - 1)}

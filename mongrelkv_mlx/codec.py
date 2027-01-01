@@ -2303,9 +2303,42 @@ def resolve_max_decoded_bytes(max_decoded_bytes: Optional[int] = None) -> int:
     )
 
 
-def _format_ceiling_error(msg: str, override_hint: Optional[str]) -> str:
+def _blob_limit_override_hint(required_bytes: Optional[int] = None) -> str:
+    if required_bytes is not None:
+        if required_bytes > _MAX_CONFIGURABLE_BYTE_LIMIT:
+            return f"exceeds hard maximum {_MAX_CONFIGURABLE_BYTE_LIMIT} bytes"
+        return (
+            f"set MONGRELKV_MAX_BLOB_BYTES to at least {required_bytes} "
+            f"or pass max_blob_bytes={required_bytes} to override"
+        )
+    return _BLOB_LIMIT_OVERRIDE_HINT
+
+
+def _decoded_limit_override_hint(required_bytes: Optional[int] = None) -> str:
+    if required_bytes is not None:
+        if required_bytes > _MAX_CONFIGURABLE_BYTE_LIMIT:
+            return f"exceeds hard maximum {_MAX_CONFIGURABLE_BYTE_LIMIT} bytes"
+        return (
+            f"set MONGRELKV_MAX_DECODED_BYTES to at least {required_bytes} "
+            f"or pass max_decoded_bytes={required_bytes} to override"
+        )
+    return _DECODED_LIMIT_OVERRIDE_HINT
+
+
+def _format_ceiling_error(
+    msg: str,
+    override_hint: Optional[Union[str, Any]],
+    *,
+    required_bytes: Optional[int] = None,
+) -> str:
     if override_hint:
-        return f"{msg} ({override_hint})"
+        hint = (
+            override_hint(required_bytes)
+            if callable(override_hint)
+            else override_hint
+        )
+        if hint:
+            return f"{msg} ({hint})"
     return msg
 
 
@@ -2373,10 +2406,16 @@ def _stat_confined_leaf_fd(
     if not stat.S_ISREG(st.st_mode):
         raise MongrelKVSecurityError(f"Path is not a regular file: {leaf!r}")
     if st.st_size > max_bytes:
+        hint = (
+            _blob_limit_override_hint(st.st_size)
+            if override_hint == _BLOB_LIMIT_OVERRIDE_HINT
+            else override_hint
+        )
         raise MongrelKVValidationError(
             _format_ceiling_error(
                 f"File {leaf!r} size {st.st_size} exceeds {max_bytes}-byte ceiling",
-                override_hint,
+                hint,
+                required_bytes=st.st_size,
             )
         )
     return _stat_identity_from_stat_result(st)
@@ -2406,10 +2445,16 @@ def _stat_local_regular_file(
     if not stat.S_ISREG(st.st_mode):
         raise MongrelKVSecurityError(f"Path is not a regular file: {path}")
     if st.st_size > max_bytes:
+        hint = (
+            _blob_limit_override_hint(st.st_size)
+            if override_hint == _BLOB_LIMIT_OVERRIDE_HINT
+            else override_hint
+        )
         raise MongrelKVValidationError(
             _format_ceiling_error(
                 f"File {path} size {st.st_size} exceeds {max_bytes}-byte ceiling",
-                override_hint,
+                hint,
+                required_bytes=st.st_size,
             )
         )
     return _stat_identity_from_stat_result(st)
@@ -2452,10 +2497,16 @@ def _read_confined_leaf_fd_with_id(
         if not stat.S_ISREG(st_pre.st_mode):
             raise MongrelKVSecurityError(f"Path is not a regular file: {leaf!r}")
         if st_pre.st_size > max_bytes:
+            hint = (
+                _blob_limit_override_hint(st_pre.st_size)
+                if override_hint == _BLOB_LIMIT_OVERRIDE_HINT
+                else override_hint
+            )
             raise MongrelKVValidationError(
                 _format_ceiling_error(
                     f"File {leaf!r} size {st_pre.st_size} exceeds {max_bytes}-byte ceiling",
-                    override_hint,
+                    hint,
+                    required_bytes=st_pre.st_size,
                 )
             )
         id_pre = _stat_identity_from_stat_result(st_pre)
@@ -2535,7 +2586,9 @@ def resolve_mongrelkv_page_path(
                 raise MongrelKVValidationError(
                     _format_ceiling_error(
                         f"MongrelKV page file size {st.st_size} outside [1, {eff_max_blob}]",
-                        _BLOB_LIMIT_OVERRIDE_HINT if st.st_size > eff_max_blob else None,
+                        _blob_limit_override_hint(st.st_size)
+                        if st.st_size > eff_max_blob
+                        else None,
                     )
                 )
         finally:
@@ -2577,10 +2630,16 @@ def _read_bounded_regular_file_with_id(
         if not stat.S_ISREG(st_pre.st_mode):
             raise MongrelKVSecurityError(f"Path is not a regular file: {path}")
         if st_pre.st_size > max_bytes:
+            hint = (
+                _blob_limit_override_hint(st_pre.st_size)
+                if override_hint == _BLOB_LIMIT_OVERRIDE_HINT
+                else override_hint
+            )
             raise MongrelKVValidationError(
                 _format_ceiling_error(
                     f"File {path} size {st_pre.st_size} exceeds {max_bytes}-byte ceiling",
-                    override_hint,
+                    hint,
+                    required_bytes=st_pre.st_size,
                 )
             )
         id_pre = _stat_identity_from_stat_result(st_pre)
@@ -3036,22 +3095,9 @@ def encode_mkkv_v1(
                 f"MKKV v1 encode received layers outside scope {scope!r}: {extra}"
             )
 
-    out = bytearray()
+    prepared_v1: List[Tuple[int, int, bool, np.ndarray, np.ndarray]] = []
     total_decoded_bytes = 0
-    out.extend(
-        struct.pack(
-            MKKV_HEADER_FMT,
-            MKKV_MAGIC,
-            MKKV_VERSION_V1,
-            SCOPE_TO_WIRE_ID[scope],
-            qkind.as_v1_u8(),
-            qkind.group_size,
-            n_kv_heads,
-            n_tokens,
-            len(exp_layers),
-            0,
-        )
-    )
+    total_wire_bytes = MKKV_HEADER_BYTES
     for lid in exp_layers:
         if lid not in layers_kv:
             raise MongrelKVValidationError(f"Missing layer {lid} for scope {scope!r}")
@@ -3074,15 +3120,42 @@ def encode_mkkv_v1(
                 raise MongrelKVValidationError(
                     f"Bolt E4B layer {lid} head_dim {hd} != expected {exp_hd}"
                 )
+        exp_dlen, exp_slen = _expected_mkkv_layer_lengths(
+            qkind, n_tokens, n_kv_heads, hd
+        )
         total_decoded_bytes += n_tokens * n_kv_heads * hd * 2 * 4
-        if total_decoded_bytes > eff_max_decoded:
-            raise MongrelKVValidationError(
-                _format_ceiling_error(
-                    f"MKKV v1 decoded FP32 size {total_decoded_bytes} exceeds {eff_max_decoded} bytes",
-                    _DECODED_LIMIT_OVERRIDE_HINT,
-                )
+        total_wire_bytes += MKKV_V1_LAYER_DESC_BYTES + 2 * exp_dlen + 2 * exp_slen
+        prepared_v1.append((lid, hd, is_glob, k_f32, v_f32))
+    if total_decoded_bytes > eff_max_decoded:
+        raise MongrelKVValidationError(
+            _format_ceiling_error(
+                f"MKKV v1 decoded FP32 size {total_decoded_bytes} exceeds {eff_max_decoded} bytes",
+                _decoded_limit_override_hint(total_decoded_bytes),
             )
-        _expected_mkkv_layer_lengths(qkind, n_tokens, n_kv_heads, hd)
+        )
+    if total_wire_bytes > eff_max_blob:
+        raise MongrelKVValidationError(
+            _format_ceiling_error(
+                f"MKKV v1 blob size {total_wire_bytes} exceeds {eff_max_blob} bytes",
+                _blob_limit_override_hint(total_wire_bytes),
+            )
+        )
+    out = bytearray()
+    out.extend(
+        struct.pack(
+            MKKV_HEADER_FMT,
+            MKKV_MAGIC,
+            MKKV_VERSION_V1,
+            SCOPE_TO_WIRE_ID[scope],
+            qkind.as_v1_u8(),
+            qkind.group_size,
+            n_kv_heads,
+            n_tokens,
+            len(exp_layers),
+            0,
+        )
+    )
+    for lid, hd, is_glob, k_f32, v_f32 in prepared_v1:
         k_data, k_scales = quantize_mkkv_tensor(k_f32, qkind)
         v_data, v_scales = quantize_mkkv_tensor(v_f32, qkind)
         out.extend(
@@ -3102,13 +3175,6 @@ def encode_mkkv_v1(
         out.extend(v_data)
         out.extend(k_scales)
         out.extend(v_scales)
-        if len(out) > eff_max_blob:
-            raise MongrelKVValidationError(
-                _format_ceiling_error(
-                    f"MKKV v1 blob exceeds {eff_max_blob} bytes",
-                    _BLOB_LIMIT_OVERRIDE_HINT,
-                )
-            )
     return bytes(out)
 
 
@@ -3156,22 +3222,9 @@ def encode_mkkv_v2(
                 f"MKKV v2 layers outside scope {scope!r}: quants={extra_q}, kv={extra_kv}"
             )
 
-    out = bytearray()
+    prepared_v2: List[Tuple[int, int, KvQuantKind, np.ndarray, np.ndarray]] = []
     total_decoded_bytes = 0
-    out.extend(
-        struct.pack(
-            MKKV_HEADER_FMT,
-            MKKV_MAGIC,
-            MKKV_VERSION_V2,
-            SCOPE_TO_WIRE_ID[scope],
-            MKKV_QUANT_MIXED_V2,
-            0,
-            n_kv_heads,
-            n_tokens,
-            len(exp_layers),
-            0,
-        )
-    )
+    total_wire_bytes = MKKV_HEADER_BYTES
     for lid in exp_layers:
         if lid not in layers_kv or lid not in layer_quants:
             raise MongrelKVValidationError(
@@ -3198,15 +3251,42 @@ def encode_mkkv_v2(
                 raise MongrelKVValidationError(
                     f"Bolt E4B layer {lid} head_dim {hd} != expected {exp_hd}"
                 )
+        exp_dlen, exp_slen = _expected_mkkv_layer_lengths(
+            lq, n_tokens, n_kv_heads, hd
+        )
         total_decoded_bytes += n_tokens * n_kv_heads * hd * 2 * 4
-        if total_decoded_bytes > eff_max_decoded:
-            raise MongrelKVValidationError(
-                _format_ceiling_error(
-                    f"MKKV v2 decoded FP32 size {total_decoded_bytes} exceeds {eff_max_decoded} bytes",
-                    _DECODED_LIMIT_OVERRIDE_HINT,
-                )
+        total_wire_bytes += MKKV_V2_LAYER_DESC_BYTES + 2 * exp_dlen + 2 * exp_slen
+        prepared_v2.append((lid, hd, lq, k_f32, v_f32))
+    if total_decoded_bytes > eff_max_decoded:
+        raise MongrelKVValidationError(
+            _format_ceiling_error(
+                f"MKKV v2 decoded FP32 size {total_decoded_bytes} exceeds {eff_max_decoded} bytes",
+                _decoded_limit_override_hint(total_decoded_bytes),
             )
-        _expected_mkkv_layer_lengths(lq, n_tokens, n_kv_heads, hd)
+        )
+    if total_wire_bytes > eff_max_blob:
+        raise MongrelKVValidationError(
+            _format_ceiling_error(
+                f"MKKV v2 blob size {total_wire_bytes} exceeds {eff_max_blob} bytes",
+                _blob_limit_override_hint(total_wire_bytes),
+            )
+        )
+    out = bytearray()
+    out.extend(
+        struct.pack(
+            MKKV_HEADER_FMT,
+            MKKV_MAGIC,
+            MKKV_VERSION_V2,
+            SCOPE_TO_WIRE_ID[scope],
+            MKKV_QUANT_MIXED_V2,
+            0,
+            n_kv_heads,
+            n_tokens,
+            len(exp_layers),
+            0,
+        )
+    )
+    for lid, hd, lq, k_f32, v_f32 in prepared_v2:
         k_data, k_scales = quantize_mkkv_tensor(k_f32, lq)
         v_data, v_scales = quantize_mkkv_tensor(v_f32, lq)
         out.extend(
@@ -3228,13 +3308,6 @@ def encode_mkkv_v2(
         out.extend(v_data)
         out.extend(k_scales)
         out.extend(v_scales)
-        if len(out) > eff_max_blob:
-            raise MongrelKVValidationError(
-                _format_ceiling_error(
-                    f"MKKV v2 blob exceeds {eff_max_blob} bytes",
-                    _BLOB_LIMIT_OVERRIDE_HINT,
-                )
-            )
     return bytes(out)
 
 
@@ -3269,7 +3342,7 @@ def parse_mkkv(
         raise MongrelKVValidationError(
             _format_ceiling_error(
                 f"MKKV blob length {data_len} exceeds {eff_max_blob} bytes",
-                _BLOB_LIMIT_OVERRIDE_HINT,
+                _blob_limit_override_hint(data_len),
             )
         )
     if data_len < MKKV_HEADER_BYTES:
@@ -3429,13 +3502,6 @@ def parse_mkkv(
             )
         layer_decoded = n_tokens * n_kv_heads * hd * 2 * 4
         total_decoded_bytes += layer_decoded
-        if total_decoded_bytes > eff_max_decoded:
-            raise MongrelKVValidationError(
-                _format_ceiling_error(
-                    f"MKKV decoded FP32 size {total_decoded_bytes} exceeds {eff_max_decoded} bytes",
-                    _DECODED_LIMIT_OVERRIDE_HINT,
-                )
-            )
         k_start = pos
         v_start = k_start + k_len
         ks_start = v_start + v_len
@@ -3461,6 +3527,13 @@ def parse_mkkv(
     if pos != data_len:
         raise MongrelKVValidationError(
             f"MKKV trailing bytes after payload: {data_len - pos} unexpected byte(s)"
+        )
+    if total_decoded_bytes > eff_max_decoded:
+        raise MongrelKVValidationError(
+            _format_ceiling_error(
+                f"MKKV decoded FP32 size {total_decoded_bytes} exceeds {eff_max_decoded} bytes",
+                _decoded_limit_override_hint(total_decoded_bytes),
+            )
         )
 
     layers: List[MongrelKVLayer] = []
@@ -7841,7 +7914,7 @@ class MongrelKVPageCache:
             raise MongrelKVValidationError(
                 _format_ceiling_error(
                     f"MKKV blob length {summary.nbytes} exceeds {eff_max_blob} bytes",
-                    _BLOB_LIMIT_OVERRIDE_HINT,
+                    _blob_limit_override_hint(summary.nbytes),
                 )
             )
         if isinstance(summary.page_metadata, MongrelKVPage):
@@ -7850,7 +7923,7 @@ class MongrelKVPageCache:
                 raise MongrelKVValidationError(
                     _format_ceiling_error(
                         f"MKKV decoded FP32 size {dec_bytes} exceeds {eff_max_decoded} bytes",
-                        _DECODED_LIMIT_OVERRIDE_HINT,
+                        _decoded_limit_override_hint(dec_bytes),
                     )
                 )
         verify_blob_digests(
