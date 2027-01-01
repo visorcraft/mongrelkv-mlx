@@ -1243,6 +1243,237 @@ class TestMongrelKVFailClosedSecurity(unittest.TestCase):
         with self.assertRaises(MongrelKVValidationError):
             parse_chsp(bytes(chsp_b))
 
+    def test_mhsp_chsp_join_buffers_parity_and_mutable_view_safety(self):
+        from dataclasses import replace
+        from unittest.mock import patch
+        import mongrelkv_mlx.codec as codec_mod
+
+        mhsp_seed = _build_rust_parity_mhsp()
+        chsp_seed = _build_rust_parity_chsp()
+
+        # 1. Offset-sliced memoryview(bytes), bytearray, read-only memoryview over
+        #    mutable bytearray, post-encode mutation isolation, and all 9
+        #    (src_quant -> dst_quant) lazy re-encode conversions.
+        for src_q in HybridRecurrentQuant:
+            ref_m_src = encode_mhsp(mhsp_seed, src_q)
+            ref_c_src = encode_chsp(chsp_seed, src_q)
+            lazy_m = parse_mhsp(ref_m_src, decode_recurrent_states=False)
+            lazy_c = parse_chsp(ref_c_src, decode_recurrent_states=False)
+
+            backed_mutables = []
+            mut_layers = []
+            for layer in lazy_m.layers:
+                k = None
+                v = None
+                if layer.k_bytes is not None:
+                    k_buf = bytearray(layer.k_bytes)
+                    backed_mutables.append(k_buf)
+                    k = k_buf
+                if layer.v_bytes is not None:
+                    v_buf = bytearray(layer.v_bytes)
+                    backed_mutables.append(v_buf)
+                    v = memoryview(v_buf).toreadonly()
+                gdn = layer.gdn
+                if gdn is not None and gdn.raw_state_bytes is not None:
+                    raw_b = bytes(gdn.raw_state_bytes)
+                    padded = b"\xaa\xbb\xcc" + raw_b + b"\xdd\xee"
+                    raw_mv = memoryview(padded)[3 : 3 + len(raw_b)]
+                    gdn = replace(gdn, raw_state_bytes=raw_mv)
+                mut_layers.append(replace(layer, k_bytes=k, v_bytes=v, gdn=gdn))
+            mut_m = replace(lazy_m, layers=tuple(mut_layers))
+
+            mut_mamba = []
+            for ml in lazy_c.mamba_layers:
+                if ml.raw_state_bytes is not None:
+                    raw_b = bytes(ml.raw_state_bytes)
+                    padded = b"\x11\x22" + raw_b + b"\x33"
+                    mv = memoryview(padded)[2 : 2 + len(raw_b)]
+                    mut_mamba.append(replace(ml, raw_state_bytes=mv))
+                else:
+                    mut_mamba.append(ml)
+            mut_attn = []
+            for al in lazy_c.attn_layers:
+                kb = bytearray(al.k_bytes)
+                vb = bytearray(al.v_bytes)
+                backed_mutables.extend([kb, vb])
+                mut_attn.append(
+                    replace(al, k_bytes=kb, v_bytes=memoryview(vb).toreadonly())
+                )
+            mut_c = replace(
+                lazy_c, mamba_layers=tuple(mut_mamba), attn_layers=tuple(mut_attn)
+            )
+
+            encoded_outputs = []
+            for dst_q in HybridRecurrentQuant:
+                exp_m = (
+                    encode_mhsp(mhsp_seed, dst_q)
+                    if dst_q == src_q
+                    else encode_mhsp(
+                        parse_mhsp(ref_m_src, decode_recurrent_states=True), dst_q
+                    )
+                )
+                got_m = encode_mhsp(mut_m, dst_q)
+                self.assertEqual(got_m, exp_m)
+                encoded_outputs.append((got_m, hashlib.sha256(got_m).hexdigest()))
+
+                exp_c = (
+                    encode_chsp(chsp_seed, dst_q)
+                    if dst_q == src_q
+                    else encode_chsp(
+                        parse_chsp(ref_c_src, decode_recurrent_states=True), dst_q
+                    )
+                )
+                got_c = encode_chsp(mut_c, dst_q)
+                self.assertEqual(got_c, exp_c)
+                encoded_outputs.append((got_c, hashlib.sha256(got_c).hexdigest()))
+
+            # Post-encode mutation of caller-owned bytearrays must not alter returned bytes.
+            for buf in backed_mutables:
+                for i in range(len(buf)):
+                    buf[i] ^= 0xFF
+            for blob_bytes, before_sha in encoded_outputs:
+                self.assertEqual(hashlib.sha256(blob_bytes).hexdigest(), before_sha)
+
+        # 2. bytes subclass overriding __len__ must never bypass payload-length or cap checks.
+        class HalfLenBytes(bytes):
+            def __len__(self) -> int:
+                return super().__len__() // 2
+
+        base_c = parse_chsp(encode_chsp(chsp_seed, HybridRecurrentQuant.FP32))
+        orig_k = bytes(base_c.attn_layers[0].k_bytes)
+        bad_double_k = HalfLenBytes(orig_k + orig_k)
+        bad_c_double = replace(
+            base_c,
+            attn_layers=(
+                replace(base_c.attn_layers[0], k_bytes=bad_double_k),
+                *base_c.attn_layers[1:],
+            ),
+        )
+        with self.assertRaises(MongrelKVValidationError):
+            encode_chsp(bad_c_double, HybridRecurrentQuant.FP32)
+
+        class LyingLenBytes(bytes):
+            def __len__(self) -> int:
+                return 1
+
+        lying_k = LyingLenBytes(orig_k)
+        lying_c = replace(
+            base_c,
+            attn_layers=(
+                replace(base_c.attn_layers[0], k_bytes=lying_k),
+                *base_c.attn_layers[1:],
+            ),
+        )
+        expected_c_fp32 = encode_chsp(chsp_seed, HybridRecurrentQuant.FP32)
+        self.assertEqual(
+            encode_chsp(lying_c, HybridRecurrentQuant.FP32), expected_c_fp32
+        )
+        with patch.object(codec_mod, "MAX_HYBRID_PAGE_BYTES", len(expected_c_fp32) - 1):
+            with self.assertRaises(MongrelKVValidationError):
+                encode_chsp(lying_c, HybridRecurrentQuant.FP32)
+
+        # 3. bytearray subclass overriding __bytes__ must emit raw C buffer bytes.
+        class CustomBytesBytearray(bytearray):
+            def __bytes__(self) -> bytes:
+                return b"X" * len(self)
+
+        custom_c = replace(
+            base_c,
+            attn_layers=(
+                replace(base_c.attn_layers[0], k_bytes=CustomBytesBytearray(orig_k)),
+                *base_c.attn_layers[1:],
+            ),
+        )
+        self.assertEqual(
+            encode_chsp(custom_c, HybridRecurrentQuant.FP32), expected_c_fp32
+        )
+
+        base_m = parse_mhsp(encode_mhsp(mhsp_seed, HybridRecurrentQuant.FP32))
+        expected_m_fp32 = encode_mhsp(mhsp_seed, HybridRecurrentQuant.FP32)
+        m_layers = list(base_m.layers)
+        for idx, layer in enumerate(m_layers):
+            if layer.k_bytes is not None:
+                m_layers[idx] = replace(
+                    layer, k_bytes=CustomBytesBytearray(bytes(layer.k_bytes))
+                )
+                break
+        custom_m = replace(base_m, layers=tuple(m_layers))
+        self.assertEqual(
+            encode_mhsp(custom_m, HybridRecurrentQuant.FP32), expected_m_fp32
+        )
+        with patch.object(codec_mod, "MAX_HYBRID_PAGE_BYTES", len(expected_m_fp32) - 1):
+            with self.assertRaises(MongrelKVValidationError):
+                encode_mhsp(custom_m, HybridRecurrentQuant.FP32)
+
+        lazy_c_fp32 = parse_chsp(expected_c_fp32, decode_recurrent_states=False)
+        lying_c_fp32 = replace(
+            lazy_c_fp32,
+            mamba_layers=tuple(
+                replace(ml, raw_state_bytes=LyingLenBytes(bytes(ml.raw_state_bytes)))
+                for ml in lazy_c_fp32.mamba_layers
+            ),
+        )
+        self.assertEqual(
+            encode_chsp(lying_c_fp32, HybridRecurrentQuant.FP32), expected_c_fp32
+        )
+        expected_c_bf16 = encode_chsp(chsp_seed, HybridRecurrentQuant.BF16)
+        lazy_c_bf16 = parse_chsp(expected_c_bf16, decode_recurrent_states=False)
+        lying_c_bf16 = replace(
+            lazy_c_bf16,
+            mamba_layers=tuple(
+                replace(ml, raw_state_bytes=LyingLenBytes(bytes(ml.raw_state_bytes)))
+                for ml in lazy_c_bf16.mamba_layers
+            ),
+        )
+        expected_bf16_to_fp32 = encode_chsp(
+            parse_chsp(expected_c_bf16, decode_recurrent_states=True),
+            HybridRecurrentQuant.FP32,
+        )
+        self.assertEqual(
+            encode_chsp(lying_c_bf16, HybridRecurrentQuant.FP32), expected_bf16_to_fp32
+        )
+
+        # 4. Wider-itemsize, 2D, strided, and released memoryviews must fail closed.
+        n_k = len(orig_k)
+        released_mv = memoryview(bytes(n_k))
+        released_mv.release()
+        bad_views = [
+            memoryview(bytes(n_k * 2)).cast("H"),
+            memoryview(bytes(n_k * 2)).cast("B", (n_k, 2)),
+            memoryview(bytes(n_k * 2))[::2],
+            released_mv,
+        ]
+        for bad_mv in bad_views:
+            bad_c = replace(
+                base_c,
+                attn_layers=(
+                    replace(base_c.attn_layers[0], k_bytes=bad_mv),
+                    *base_c.attn_layers[1:],
+                ),
+            )
+            with self.assertRaises(MongrelKVValidationError):
+                encode_chsp(bad_c, HybridRecurrentQuant.FP32)
+
+        kv_idx = next(
+            i for i, layer in enumerate(base_m.layers) if layer.k_bytes is not None
+        )
+        n_mk = len(base_m.layers[kv_idx].k_bytes)
+        released_mk = memoryview(bytes(n_mk))
+        released_mk.release()
+        bad_mhsp_views = [
+            memoryview(bytes(n_mk * 2)).cast("H"),
+            memoryview(bytes(n_mk * 2)).cast("B", (n_mk, 2)),
+            memoryview(bytes(n_mk * 2))[::2],
+            released_mk,
+        ]
+        for mv_m in bad_mhsp_views:
+            ml_bad = list(base_m.layers)
+            ml_bad[kv_idx] = replace(ml_bad[kv_idx], k_bytes=mv_m)
+            with self.assertRaises(MongrelKVValidationError):
+                encode_mhsp(
+                    replace(base_m, layers=tuple(ml_bad)), HybridRecurrentQuant.FP32
+                )
+
     def test_manifest_crc32_system_prompt_and_base_fingerprint_enforcement(self):
         blob = self._sample_mkkv_v2()
         raw_text = b"synthetic memory page evidence\n"
