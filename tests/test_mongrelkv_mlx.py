@@ -46,7 +46,11 @@ from mongrelkv_mlx import (
     MHSP_PRESENCE_INDEXER,
     MHSP_PRESENCE_KV,
     MKKV_HEADER_BYTES,
+    MLA_B512_HEAD_DIM,
+    MLA_B512_ROT_DIM,
     SCOPE_LAYERS,
+    SCOPE_TO_WIRE_ID,
+    WIRE_ID_TO_SCOPE,
     CascadeAttnLayer,
     CascadeHeader,
     CascadeKvType,
@@ -68,6 +72,7 @@ from mongrelkv_mlx import (
     Qwen4LayerRow,
     Qwen4LayerState,
     Qwen4StatePage,
+    block_fwht_512_f32_last_dim,
     canonical_manifest_signing_bytes,
     compute_base_vo_fingerprint,
     compute_combined_page_checksum,
@@ -76,6 +81,9 @@ from mongrelkv_mlx import (
     compute_prefix_cache_isolation_salt,
     compute_sha256_hex,
     compute_system_prompt_sha256,
+    decode_hybrid_kv_tensor,
+    dequantize_mkkv_layer_kv,
+    dequantize_mkkv_tensor,
     dequantize_recurrent_state,
     describe_mongrelkv_capabilities,
     encode_chsp,
@@ -86,13 +94,16 @@ from mongrelkv_mlx import (
     enforce_mongrel_kv_thinking_disabled,
     escape_standard_cache_salt,
     estimate_parsed_page_expanded_bytes,
+    expected_mkkv_layer_kv_lengths,
     extract_chat_system_prompt,
     extract_chsp_page,
     extract_mhsp_page,
     extract_mkkv_page,
     extract_mongrelkv_page,
+    fwht_f32_last_dim,
     hydrate_prompt_cache,
     is_global_layer,
+    is_mla_scope,
     load_mongrelkv_page,
     match_tok_hist_prefix_le32,
     pack_tok_hist_le32,
@@ -103,10 +114,13 @@ from mongrelkv_mlx import (
     parse_mongrelkv_page_metadata,
     parse_strict_json_object,
     prepare_and_hydrate_prompt_cache,
+    quantize_mkkv_layer_kv,
+    quantize_mkkv_tensor,
     quantize_recurrent_state,
     read_base_fingerprint,
     rebase_partial_rope_keys,
     resolve_mongrelkv_page_path,
+    scope_has_local_layers,
     sign_manifest_hmac,
     validate_recurrent_state_bytes,
     verify_blob_digests,
@@ -4606,6 +4620,601 @@ class TestStandaloneMongrelKVMlxPackaging(unittest.TestCase):
                 resolve_max_blob_bytes(bad_kw)  # type: ignore[arg-type]
             with self.assertRaises(MongrelKVValidationError):
                 resolve_max_decoded_bytes(bad_kw)  # type: ignore[arg-type]
+
+    def test_v120_fwht_quant_hydration_extraction_and_generic_mla_fail_closed(self):
+        # 1. Wire IDs & scope/quant metadata for MongrelKV v1.2.0.
+        self.assertEqual(SCOPE_TO_WIRE_ID["generic_mla"], 9)
+        self.assertEqual(WIRE_ID_TO_SCOPE[9], "generic_mla")
+        self.assertTrue(is_mla_scope("generic_mla"))
+        self.assertFalse(is_mla_scope("generic_global"))
+        self.assertFalse(scope_has_local_layers("generic_mla"))
+        self.assertEqual(MLA_B512_ROT_DIM, 512)
+        self.assertEqual(MLA_B512_HEAD_DIM, 576)
+
+        for wid, qk, lbl in (
+            (1, KvQuantKind.BF16, "bf16"),
+            (2, KvQuantKind.INT8_G32, "int8_g32"),
+            (3, KvQuantKind.INT4_G32, "int4_g32"),
+            (4, KvQuantKind.K_INT8_V_INT4_G32_FWHT, "k_int8_v_int4_g32_fwht"),
+            (5, KvQuantKind.K_INT4_V_INT4_G32_FWHT, "k_int4_v_int4_g32_fwht"),
+            (6, KvQuantKind.MLA_INT4_G32_FWHT, "mla_int4_g32_fwht"),
+            (7, KvQuantKind.MLA_INT4_G32_FWHT_B512, "mla_int4_g32_fwht_b512"),
+        ):
+            self.assertEqual(KvQuantKind.from_v2_u8(wid), qk)
+            self.assertEqual(qk.as_v2_u8(), wid)
+            self.assertEqual(KvQuantKind.from_str(lbl), qk)
+            self.assertEqual(qk.label, lbl)
+        for bad_id in (0, 8, 9, 255):
+            with self.assertRaises(MongrelKVValidationError):
+                KvQuantKind.from_v2_u8(bad_id)
+
+        # 2. Canonical orthonormal Sylvester FWHT self-inverse + block-512 RoPE tail invariance.
+        rng = np.random.default_rng(120)
+        x512 = rng.standard_normal((3, 2, 512)).astype(np.float32) * 0.5
+        y512 = fwht_f32_last_dim(x512)
+        x512_rt = fwht_f32_last_dim(y512)
+        self.assertLess(float(np.max(np.abs(x512_rt - x512))), 1e-5)
+
+        x576 = rng.standard_normal((2, 1, 576)).astype(np.float32) * 0.5
+        y576 = block_fwht_512_f32_last_dim(x576)
+        # Unrotated tail [512:576] MUST be preserved bit-for-bit.
+        np.testing.assert_array_equal(
+            y576[..., 512:].view(np.uint32), x576[..., 512:].view(np.uint32)
+        )
+        x576_rt = block_fwht_512_f32_last_dim(y576)
+        self.assertLess(float(np.max(np.abs(x576_rt[..., :512] - x576[..., :512]))), 1e-5)
+        np.testing.assert_array_equal(
+            x576_rt[..., 512:].view(np.uint32), x576[..., 512:].view(np.uint32)
+        )
+        with self.assertRaises(MongrelKVValidationError):
+            fwht_f32_last_dim(np.zeros((1, 1, 96), dtype=np.float32))
+        with self.assertRaises(MongrelKVValidationError):
+            block_fwht_512_f32_last_dim(np.zeros((1, 1, 512), dtype=np.float32))
+
+        # 3. Zero-borrow INT4 unpack exhaustive parity across all 256 byte values (NumPy + MLX).
+        all_bytes = np.arange(256, dtype=np.uint8)
+        scales_one = np.full((16,), np.float16(1.0), dtype="<f2").tobytes()
+        dq_np = dequantize_mkkv_tensor(all_bytes.tobytes(), scales_one, KvQuantKind.INT4_G32, (1, 1, 512))
+        ref_vals = []
+        for b in range(256):
+            lo = (b & 0x0F) - (16 if (b & 0x08) else 0)
+            hi = (b >> 4) - (16 if (b & 0x80) else 0)
+            ref_vals.extend([float(lo), float(hi)])
+        np.testing.assert_array_equal(dq_np.reshape(-1), np.asarray(ref_vals, dtype=np.float32))
+        p_mx = mx.array(all_bytes.reshape(16, 16))
+        s_u16_mx = mx.full((16, 1), 0x3C00, dtype=mx.uint16)
+        out_mx, ok_mx = _codec_mod._mx_dequant_int4_g32(p_mx, s_u16_mx, s_u16_mx.view(mx.float16))
+        mx.eval(out_mx, ok_mx)
+        self.assertTrue(bool(ok_mx.item()))
+        np.testing.assert_array_equal(
+            np.asarray(out_mx, dtype=np.float32).reshape(-1),
+            np.asarray(ref_vals, dtype=np.float32),
+        )
+
+        # 4. FWHT layer_quant_id 4 & 5: lazy vs eager hydration parity (pos_offset=0, RoPE rebase, partial overlap)
+        #    and live extraction roundtrip.
+        model = gemma4_text.Model(
+            gemma4_text.ModelArgs(
+                hidden_size=32,
+                num_hidden_layers=24,
+                intermediate_size=64,
+                num_attention_heads=2,
+                head_dim=64,
+                global_head_dim=128,
+                global_partial_rotary_factor=0.25,
+                vocab_size=64,
+                vocab_size_per_layer_input=64,
+                num_key_value_heads=2,
+                num_kv_shared_layers=0,
+                hidden_size_per_layer_input=16,
+                sliding_window=512,
+                sliding_window_pattern=6,
+                layer_types=[
+                    "full_attention" if is_global_layer(i) else "sliding_attention"
+                    for i in range(24)
+                ],
+                use_double_wide_mlp=False,
+            )
+        )
+        n_tok, n_kv, hd = 6, 2, 64
+        # Build synthetic pure-GQA 2-layer model for full coverage extraction & partial overlap testing.
+        raw_kv = {
+            5: (
+                rng.standard_normal((n_tok, 2, 128)).astype(np.float32) * 0.35,
+                rng.standard_normal((n_tok, 2, 128)).astype(np.float32) * 0.35,
+            ),
+            11: (
+                rng.standard_normal((n_tok, 2, 128)).astype(np.float32) * 0.35,
+                rng.standard_normal((n_tok, 2, 128)).astype(np.float32) * 0.35,
+            ),
+            17: (
+                rng.standard_normal((n_tok, 2, 128)).astype(np.float32) * 0.35,
+                rng.standard_normal((n_tok, 2, 128)).astype(np.float32) * 0.35,
+            ),
+            23: (
+                rng.standard_normal((n_tok, 2, 128)).astype(np.float32) * 0.35,
+                rng.standard_normal((n_tok, 2, 128)).astype(np.float32) * 0.35,
+            ),
+        }
+        # Confirm asymmetric wire lengths for layer_quant_id=4 (INT8 K, INT4 V).
+        kd, vd, ks, vs = expected_mkkv_layer_kv_lengths(
+            "fa_5_11_17_23", KvQuantKind.K_INT8_V_INT4_G32_FWHT, n_tok, 2, 128
+        )
+        self.assertEqual(kd, n_tok * 2 * 128)
+        self.assertEqual(vd, (n_tok * 2 * 128) // 2)
+        self.assertEqual(ks, ((n_tok * 2 * 128) // 32) * 2)
+        self.assertEqual(vs, ks)
+
+        for lq_map in (
+            {
+                5: KvQuantKind.K_INT8_V_INT4_G32_FWHT,
+                11: KvQuantKind.K_INT8_V_INT4_G32_FWHT,
+                17: KvQuantKind.K_INT8_V_INT4_G32_FWHT,
+                23: KvQuantKind.INT8_G32,
+            },
+            {
+                5: KvQuantKind.K_INT4_V_INT4_G32_FWHT,
+                11: KvQuantKind.K_INT4_V_INT4_G32_FWHT,
+                17: KvQuantKind.K_INT4_V_INT4_G32_FWHT,
+                23: KvQuantKind.K_INT4_V_INT4_G32_FWHT,
+            },
+        ):
+            blob = encode_mkkv_v2(
+                scope="fa_5_11_17_23",
+                n_tokens=n_tok,
+                layers_kv=raw_kv,
+                layer_quants=lq_map,
+                n_kv_heads=2,
+            )
+            eager_p = parse_mkkv(blob, decode_tensors=True)
+            lazy_p = parse_mkkv(blob, decode_tensors=False, validate_numeric=True)
+            for pos_off in (0, 4):
+                c_eager = make_prompt_cache(model)
+                c_lazy = make_prompt_cache(model)
+                if pos_off > 0:
+                    sys_toks = mx.array([[1, 2, 3, 4]], dtype=mx.int32)
+                    mx.eval(model(sys_toks, cache=c_eager))
+                    mx.eval(model(sys_toks, cache=c_lazy))
+                hydrate_prompt_cache(
+                    model,
+                    c_eager,
+                    eager_p,
+                    pos_offset=pos_off,
+                    dtype=mx.float32,
+                )
+                hydrate_prompt_cache(
+                    model,
+                    c_lazy,
+                    lazy_p,
+                    pos_offset=pos_off,
+                    dtype=mx.float32,
+                )
+                for lid in (5, 11, 17, 23):
+                    mx.eval(c_eager[lid].keys, c_eager[lid].values, c_lazy[lid].keys, c_lazy[lid].values)
+                    np.testing.assert_array_equal(
+                        np.asarray(c_eager[lid].keys, dtype=np.float32),
+                        np.asarray(c_lazy[lid].keys, dtype=np.float32),
+                    )
+                    np.testing.assert_array_equal(
+                        np.asarray(c_eager[lid].values, dtype=np.float32),
+                        np.asarray(c_lazy[lid].values, dtype=np.float32),
+                    )
+
+            # Live extraction roundtrip with FWHT quant (v2 succeeds, v1 fails closed).
+            c_src = make_prompt_cache(model)
+            mx.eval(model(mx.array([[10, 20, 30, 40]], dtype=mx.int32), cache=c_src))
+            ext_blob = extract_mkkv_page(
+                model,
+                c_src,
+                version=2,
+                scope="fa_5_11_17_23",
+                quant=KvQuantKind.K_INT8_V_INT4_G32_FWHT,
+                last_layer_q8=True,
+            )
+            ext_parsed = parse_mkkv(ext_blob, decode_tensors=True)
+            self.assertEqual(ext_parsed.layers[0].quant, KvQuantKind.K_INT8_V_INT4_G32_FWHT)
+            self.assertEqual(ext_parsed.layers[-1].quant, KvQuantKind.INT8_G32)
+            with self.assertRaises(MongrelKVValidationError):
+                extract_mkkv_page(
+                    model,
+                    c_src,
+                    version=1,
+                    scope="fa_5_11_17_23",
+                    quant=KvQuantKind.K_INT8_V_INT4_G32_FWHT,
+                )
+
+        # Pure-GQA partial-overlap hydration on lazy FWHT page (slices V & applies inverse FWHT).
+        gqa_kv = {
+            0: (
+                rng.standard_normal((n_tok, n_kv, hd)).astype(np.float32) * 0.3,
+                rng.standard_normal((n_tok, n_kv, hd)).astype(np.float32) * 0.3,
+            )
+        }
+        gqa_blob = encode_mkkv_v2(
+            scope="generic_global",
+            n_tokens=n_tok,
+            layers_kv=gqa_kv,
+            layer_quants={0: KvQuantKind.K_INT8_V_INT4_G32_FWHT},
+            n_kv_heads=n_kv,
+        )
+        gqa_eager = parse_mkkv(gqa_blob, decode_tensors=True)
+        gqa_lazy = parse_mkkv(gqa_blob, decode_tensors=False, validate_numeric=True)
+        c_ov_e = [KVCache()]
+        c_ov_l = [KVCache()]
+        pref_k = mx.zeros((1, n_kv, 2, hd), dtype=mx.float32)
+        pref_v = mx.zeros((1, n_kv, 2, hd), dtype=mx.float32)
+        c_ov_e[0].update_and_fetch(pref_k, pref_v)
+        c_ov_l[0].update_and_fetch(pref_k, pref_v)
+        res_ov = hydrate_prompt_cache(None, c_ov_l, gqa_lazy, pos_offset=0, dtype=mx.float32)
+        hydrate_prompt_cache(None, c_ov_e, gqa_eager, pos_offset=0, dtype=mx.float32)
+        self.assertTrue(res_ov.extra_metadata["partial_overlap"])
+        self.assertEqual(res_ov.n_tokens, n_tok - 2)
+        mx.eval(c_ov_e[0].keys, c_ov_e[0].values, c_ov_l[0].keys, c_ov_l[0].values)
+        np.testing.assert_array_equal(
+            np.asarray(c_ov_e[0].keys, dtype=np.float32),
+            np.asarray(c_ov_l[0].keys, dtype=np.float32),
+        )
+        np.testing.assert_array_equal(
+            np.asarray(c_ov_e[0].values, dtype=np.float32),
+            np.asarray(c_ov_l[0].values, dtype=np.float32),
+        )
+
+        # 5. scope_id=9 (`generic_mla`) with layer_quant_id 6 (d=512) & 7 (d=576):
+        #    wire encode/decode/lazy-validate roundtrip + fail closed on strict_bolt & KVCache hydration/extraction.
+        for mla_q, mla_hd in (
+            (KvQuantKind.MLA_INT4_G32_FWHT, 512),
+            (KvQuantKind.MLA_INT4_G32_FWHT_B512, 576),
+        ):
+            k_mla = rng.standard_normal((2, 1, mla_hd)).astype(np.float32) * 0.4
+            mla_blob = encode_mkkv_v2(
+                scope="generic_mla",
+                n_tokens=2,
+                layers_kv={0: (k_mla, None)},
+                layer_quants={0: mla_q},
+                n_kv_heads=1,
+            )
+            with self.assertRaises(MongrelKVValidationError):
+                parse_mkkv(mla_blob, strict_bolt_geometry=True)
+            mla_p = parse_mkkv(mla_blob, strict_bolt_geometry=False, decode_tensors=True)
+            self.assertTrue(mla_p.is_mla)
+            self.assertTrue(mla_p.has_decoded_tensors)
+            self.assertIsNone(mla_p.layers[0].v)
+            self.assertEqual(mla_p.layers[0].k.shape, (2, 1, mla_hd))
+            mla_lazy = parse_mkkv(mla_blob, strict_bolt_geometry=False, decode_tensors=False)
+            mla_lazy.validate_numeric()
+            k_dq, v_dq = mla_lazy.layers[0].dequantize(2, 1, scope="generic_mla")
+            self.assertIsNone(v_dq)
+            np.testing.assert_array_equal(k_dq, mla_p.layers[0].k)
+
+            # Hydrating K-only MLA into standard MLX KVCache fails closed without mutating cache.
+            c_untouched = [KVCache()]
+            with self.assertRaises(MongrelKVCompatibilityError):
+                hydrate_prompt_cache(None, c_untouched, mla_p, dtype=mx.float32)
+            self.assertEqual(c_untouched[0].offset, 0)
+            self.assertIsNone(c_untouched[0].keys)
+
+            # prepare_and_hydrate_prompt_cache with pos_offset > 0 MUST reject MLA BEFORE prefix prefill!
+            c_pref_untouched = make_prompt_cache(model)
+            with self.assertRaises(MongrelKVCompatibilityError):
+                prepare_and_hydrate_prompt_cache(
+                    model,
+                    [1, 2, 3, 4],
+                    mla_p,
+                    pos_offset=2,
+                    prompt_cache=c_pref_untouched,
+                    dtype=mx.float32,
+                )
+            for layer_c in c_pref_untouched:
+                self.assertEqual(layer_c.offset, 0)
+                self.assertIsNone(layer_c.keys)
+
+            # Extracting generic_mla or MLA quant from standard MLX cache fails closed.
+            with self.assertRaises(MongrelKVCompatibilityError):
+                extract_mkkv_page(model, make_prompt_cache(model), scope="generic_mla", quant=mla_q)
+            with self.assertRaises(MongrelKVCompatibilityError):
+                extract_mkkv_page(model, make_prompt_cache(model), scope="fa_5_11_17_23", quant=mla_q)
+
+        # Malformed in-memory MKKV pages (unknown scope, empty layers, oversized head_dim)
+        # MUST fail closed in prepare_and_hydrate_prompt_cache BEFORE prefix prefill.
+        for bad_page in (
+            _codec_mod.MongrelKVPage(2, True, "unknown_scope", KvQuantKind.BF16, 0, 1, 2, ()),
+            _codec_mod.MongrelKVPage(
+                2,
+                True,
+                "generic_global",
+                KvQuantKind.BF16,
+                0,
+                1,
+                2,
+                (_codec_mod.MongrelKVLayer(0, 65536, True, KvQuantKind.K_INT8_V_INT4_G32_FWHT, None, None),),
+            ),
+        ):
+            c_bad = make_prompt_cache(model)
+            with self.assertRaises(MongrelKVValidationError):
+                prepare_and_hydrate_prompt_cache(
+                    model, [1, 2, 3, 4], bad_page, pos_offset=2, prompt_cache=c_bad, dtype=mx.float32
+                )
+            for layer_c in c_bad:
+                self.assertEqual(layer_c.offset, 0)
+                self.assertIsNone(layer_c.keys)
+
+    def test_official_v120_conformance_68_of_68_vectors(self):
+        env_dir = os.environ.get("MONGRELKV_CONFORMANCE_DIR")
+        conf_dir = (
+            Path(env_dir)
+            if env_dir
+            else Path(__file__).resolve().parents[2] / "mongrelkv" / "conformance"
+        )
+        vectors_path = conf_dir / "vectors.json"
+        if not vectors_path.is_file():
+            if env_dir or os.environ.get("MONGRELKV_REQUIRE_CONFORMANCE") == "1":
+                self.fail(f"Required MongrelKV conformance vectors missing at {vectors_path}")
+            self.skipTest(f"Sibling MongrelKV conformance fixtures not found at {vectors_path}")
+
+        doc = json.loads(vectors_path.read_text(encoding="utf-8"))
+        pos_list = doc["positive"]
+        neg_list = doc["negative"]
+        rope_list = doc["rope"]
+        neg_sec_list = doc["negative_security"]
+        self.assertEqual(len(pos_list), 15)
+        self.assertEqual(len(neg_list), 38)
+        self.assertEqual(len(rope_list), 3)
+        self.assertEqual(len(neg_sec_list), 8)
+        checked = 0
+
+        def _sha256_f32_arrays(arrays):
+            h = hashlib.sha256()
+            for a in arrays:
+                h.update(np.ascontiguousarray(a, dtype="<f4").tobytes())
+            return h.hexdigest()
+
+        # 1. All 15 positive fixtures (byte_len, CRC32, SHA-256, decoded FP32 digests, bit-exact re-encode, lazy parse).
+        for entry in pos_list:
+            raw = (conf_dir / entry["path"]).read_bytes()
+            self.assertEqual(len(raw), entry["byte_len"], entry["id"])
+            verify_crc32(raw, entry["crc32"])
+            self.assertEqual(compute_sha256_hex(raw), entry["sha256"], entry["id"])
+            strict_bolt = bool(entry.get("strict_bolt_geometry", True))
+            page = parse_mongrelkv_page(raw, strict_bolt_geometry=strict_bolt)
+            lazy = parse_mongrelkv_page_metadata(
+                raw, strict_bolt_geometry=strict_bolt, validate_numeric=True
+            )
+            self.assertEqual(type(page), type(lazy), entry["id"])
+
+            if entry["format"] == "MKKV":
+                self.assertEqual(page.scope, entry["scope"], entry["id"])
+                self.assertEqual(list(page.layer_ids), entry["layer_ids"], entry["id"])
+                got_first8 = page.layers[0].k.reshape(-1)[:8].tolist()
+                self.assertEqual(
+                    got_first8, [float(x) for x in entry["dequant_f32_first8"]], entry["id"]
+                )
+                arrs = []
+                for lv in page.layers:
+                    arrs.append(lv.k)
+                    if lv.v is not None:
+                        arrs.append(lv.v)
+                self.assertEqual(
+                    _sha256_f32_arrays(arrs), entry["dequant_f32_le_sha256"], entry["id"]
+                )
+                layers_kv = {lv.layer_id: (lv.k, lv.v) for lv in page.layers}
+                if page.is_mixed_v2:
+                    reenc = encode_mkkv_v2(
+                        scope=page.scope,
+                        n_tokens=page.n_tokens,
+                        layers_kv=layers_kv,
+                        layer_quants={lv.layer_id: lv.quant for lv in page.layers},
+                        n_kv_heads=page.n_kv_heads,
+                    )
+                else:
+                    reenc = encode_mkkv_v1(
+                        scope=page.scope,
+                        quant=page.page_quant,
+                        n_tokens=page.n_tokens,
+                        layers_kv=layers_kv,
+                        n_kv_heads=page.n_kv_heads,
+                    )
+                self.assertEqual(reenc, raw, entry["id"])
+            elif entry["format"] == "MHSP":
+                shape = (page.envelope.n_pos, page.header.n_kv_heads, page.header.head_dim)
+                kv_arrs = []
+                for layer in page.layers:
+                    if layer.k_bytes is not None and layer.v_bytes is not None:
+                        kv_arrs.append(decode_hybrid_kv_tensor(layer.k_bytes, page.header.kv_type, shape))
+                        kv_arrs.append(decode_hybrid_kv_tensor(layer.v_bytes, page.header.kv_type, shape))
+                st_arrs = [
+                    layer.gdn.state
+                    for layer in page.layers
+                    if layer.gdn is not None and layer.gdn.state is not None
+                ]
+                self.assertEqual(_sha256_f32_arrays(kv_arrs), entry["decoded_kv_f32_le_sha256"], entry["id"])
+                self.assertEqual(_sha256_f32_arrays(st_arrs), entry["decoded_state_f32_le_sha256"], entry["id"])
+                self.assertEqual(_sha256_f32_arrays([page.ple_conv]), entry["ple_conv_f32_le_sha256"], entry["id"])
+                self.assertEqual(encode_mhsp(page, page.recurrent_quant), raw, entry["id"])
+            elif entry["format"] == "CHSP":
+                shape = (page.envelope.n_pos, page.header.n_kv_heads, page.header.head_dim)
+                kv_arrs = []
+                for al in page.attn_layers:
+                    kv_arrs.append(decode_hybrid_kv_tensor(al.k_bytes, page.header.kv_type, shape))
+                    kv_arrs.append(decode_hybrid_kv_tensor(al.v_bytes, page.header.kv_type, shape))
+                ssm_arrs = [ml.ssm_state for ml in page.mamba_layers]
+                self.assertEqual(_sha256_f32_arrays(kv_arrs), entry["decoded_kv_f32_le_sha256"], entry["id"])
+                self.assertEqual(_sha256_f32_arrays(ssm_arrs), entry["decoded_ssm_f32_le_sha256"], entry["id"])
+                self.assertEqual(_sha256_f32_arrays([page.last_hidden]), entry["last_hidden_f32_le_sha256"], entry["id"])
+                self.assertEqual(encode_chsp(page, page.recurrent_quant), raw, entry["id"])
+            else:
+                self.fail(f"Unexpected positive format {entry['format']!r}")
+            checked += 1
+
+        # 2. Numeric parity: Q8_0 direct FP32 division boundary vector (1).
+        q8_par = doc["numeric_parity"]["q8_0_direct_division_boundary"]
+        q8_vals = np.asarray(q8_par["input_f32_32"], dtype=np.float32).reshape(1, 1, 32)
+        with np.errstate(divide="raise", invalid="raise", over="raise"):
+            self.assertEqual(
+                encode_hybrid_kv_tensor(q8_vals, Qwen4KvType.Q8_0).hex(),
+                q8_par["expected_q8_0_hex"],
+            )
+            self.assertEqual(
+                encode_hybrid_kv_tensor(np.zeros((1, 1, 32), dtype=np.float32), Qwen4KvType.Q8_0),
+                b"\x00" * 34,
+            )
+        checked += 1
+
+        # 3. Positive security vectors (3): hmac_golden, cache_salt_golden, bound_bundle.
+        sec = doc["security"]
+        hg = sec["hmac_golden"]
+        hg_m = parse_strict_json_object((conf_dir / hg["manifest_path"]).read_bytes(), "hmac_golden")
+        hg_key = hg["hmac_key_utf8"].encode("utf-8")
+        self.assertEqual(sign_manifest_hmac(hg_m, hg_key), hg["expected_hmac_hex"])
+        verify_manifest_hmac(hg_m, hg_key)
+        hg_pretty = parse_strict_json_object((conf_dir / hg["pretty_manifest_path"]).read_bytes(), "hmac_pretty")
+        verify_manifest_hmac(hg_pretty, hg_key)
+        checked += 1
+
+        csg = sec["cache_salt_golden"]
+        self.assertEqual(
+            compute_prefix_cache_isolation_salt(
+                csg["tenant_id"],
+                csg["page_sha256s"],
+                system_prompt_sha256=csg.get("system_prompt_sha256"),
+                base_fingerprint=csg.get("base_fingerprint"),
+                pos_offset=int(csg["pos_offset"]),
+            ),
+            csg["expected_salt"],
+        )
+        checked += 1
+
+        bb = sec["bound_bundle"]
+        bb_blob = (conf_dir / bb["page_path"]).read_bytes()
+        bb_raw = (conf_dir / bb["raw_path"]).read_bytes()
+        bb_manifest = parse_strict_json_object((conf_dir / bb["manifest_path"]).read_bytes(), "bound_manifest")
+        bb_bfp = parse_strict_json_object((conf_dir / bb["base_fingerprint_path"]).read_bytes(), "bound_bfp")
+        self.assertEqual(compute_sha256_hex(bb_raw), bb["expected_raw_sha256"])
+        self.assertEqual(compute_combined_page_checksum(bb_raw, bb_blob), bb["expected_combined_checksum"])
+        self.assertEqual(bb_bfp["vo_basis_sha256"], bb["expected_vo_basis_sha256"])
+        self.assertIs(bb_bfp["is_oscar_rv_folded"], bb["expected_is_oscar_rv_folded"])
+        bb_page = parse_mongrelkv_page(bb_blob, strict_bolt_geometry=True)
+        verify_page_security(
+            bb_blob,
+            bb_page,
+            manifest=bb_manifest,
+            raw_sidecar_bytes=bb_raw,
+            expected_crc32=bb["expected_crc32"],
+            expected_sha256=bb["expected_page_sha256"],
+            expected_system_prompt_sha256=bb["expected_system_prompt_sha256"],
+            expected_base_fingerprint=bb["expected_vo_basis_sha256"],
+            expected_is_oscar_rv_folded=bb["expected_is_oscar_rv_folded"],
+            hmac_key=bb["hmac_key_utf8"],
+        )
+        checked += 1
+
+        # 4. All 3 RoPE vectors (tolerance + bit-exact unrotated dims).
+        for entry in rope_list:
+            in_raw = (conf_dir / entry["input_f32_path"]).read_bytes()
+            exp_raw = (conf_dir / entry["expected_f32_path"]).read_bytes()
+            self.assertEqual(compute_sha256_hex(in_raw), entry["input_sha256"], entry["id"])
+            self.assertEqual(compute_sha256_hex(exp_raw), entry["expected_sha256"], entry["id"])
+            shape = (int(entry["n_vectors"]), int(entry["head_dim"]))
+            keys_in = np.frombuffer(in_raw, dtype="<f4").reshape(shape).copy()
+            expected = np.frombuffer(exp_raw, dtype="<f4").reshape(shape).copy()
+            got = rebase_partial_rope_keys(
+                keys_in,
+                delta_pos=int(entry["delta_pos"]),
+                rope_dim=int(entry["rope_dim"]),
+                rope_base=float(entry["rope_base"]),
+                rope_type=str(entry["style"]),
+                freq_scale=float(entry["freq_scale"]),
+            )
+            self.assertLessEqual(float(np.max(np.abs(got - expected))), float(entry["max_abs_tol"]), entry["id"])
+            for lo, hi in entry["unrotated_exact_ranges"]:
+                np.testing.assert_array_equal(
+                    got[..., int(lo) : int(hi)].view(np.uint32),
+                    keys_in[..., int(lo) : int(hi)].view(np.uint32),
+                )
+            checked += 1
+
+        # 5. All 38 adversarial negative parse fixtures with expected_error category validation.
+        def _matches_err(exp_err: str, msg: str) -> bool:
+            low = msg.lower()
+            checks = {
+                "bad_magic": "magic" in low,
+                "bad_version": "version" in low,
+                "truncated": "truncat" in low or "size mismatch" in low or "shorter" in low,
+                "trailing_bytes": "trailing" in low,
+                "nonzero_flags": "flag" in low,
+                "enable_thinking_forbidden": "enable_thinking" in low or "flag" in low,
+                "invalid_quant_id": "quant" in low or "restricted" in low or "forbidden" in low,
+                "unsupported_kv_type": "kv_type" in low or "f32" in low,
+                "non_canonical_int8": "-128" in low or "non-canonical" in low,
+                "negative_scale": "negative" in low,
+                "non_canonical_zero_scale": "zero scale" in low,
+                "non_finite": "non-finite" in low or "finite" in low,
+                "prefix_sha_mismatch": "prefix_token_sha256" in low or "mismatch" in low,
+                "invalid_layer_id": "layer" in low or "is_global" in low,
+                "n_pos_exceeds_tmax": "n_pos" in low or "tmax" in low,
+                "invalid_header": (
+                    "head_dim" in low
+                    or "header" in low
+                    or "ssm_inner" in low
+                    or "layer_pattern" in low
+                    or "position_contract" in low
+                    or "printable" in low
+                    or "power of 2" in low
+                ),
+            }
+            return checks.get(exp_err, False)
+
+        for entry in neg_list:
+            raw = (conf_dir / entry["path"]).read_bytes()
+            self.assertEqual(len(raw), entry["byte_len"], entry["id"])
+            strict_bolt = bool(entry.get("strict_bolt_geometry", True))
+            with self.assertRaises(MongrelKVValidationError, msg=entry["id"]) as ctx:
+                parse_mongrelkv_page(raw, strict_bolt_geometry=strict_bolt)
+            self.assertTrue(
+                _matches_err(entry["expected_error"], str(ctx.exception)),
+                f"{entry['id']}: expected {entry['expected_error']!r}, got {ctx.exception!r}",
+            )
+            checked += 1
+
+        # 6. All 8 negative_security vectors.
+        for entry in neg_sec_list:
+            exp_err = entry["expected_error"]
+            m_bytes = (conf_dir / entry["manifest_path"]).read_bytes() if "manifest_path" in entry else None
+            r_bytes = (conf_dir / entry["raw_path"]).read_bytes() if "raw_path" in entry else None
+            p_bytes = (conf_dir / entry["page_path"]).read_bytes() if "page_path" in entry else None
+            p_obj = parse_mongrelkv_page(p_bytes) if p_bytes is not None else None
+            if exp_err == "duplicate_manifest_key":
+                with self.assertRaises(MongrelKVSecurityError, msg=entry["id"]):
+                    parse_strict_json_object(m_bytes, entry["id"])
+            else:
+                m_obj = parse_strict_json_object(m_bytes, entry["id"]) if m_bytes is not None else None
+                if exp_err == "unknown_manifest_field":
+                    with self.assertRaises(MongrelKVSecurityError, msg=entry["id"]):
+                        verify_manifest_hmac(m_obj, entry["hmac_key_utf8"])
+                elif "wrong_hmac_key_utf8" in entry:
+                    with self.assertRaises(MongrelKVIntegrityError, msg=entry["id"]):
+                        verify_manifest_hmac(m_obj, entry["wrong_hmac_key_utf8"])
+                else:
+                    exp_exc = MongrelKVIntegrityError if exp_err == "crc32_mismatch" else MongrelKVSecurityError
+                    with self.assertRaises(exp_exc, msg=entry["id"]):
+                        verify_page_security(
+                            p_bytes,
+                            p_obj,
+                            manifest=m_obj,
+                            raw_sidecar_bytes=r_bytes,
+                            expected_crc32=entry.get("expected_crc32"),
+                            expected_system_prompt_sha256=(
+                                entry.get("wrong_system_prompt_sha256")
+                                or entry.get("expected_system_prompt_sha256")
+                            ),
+                            expected_base_fingerprint=(
+                                entry.get("wrong_vo_basis_sha256")
+                                or entry.get("expected_vo_basis_sha256")
+                            ),
+                            hmac_key=entry.get("hmac_key_utf8"),
+                        )
+            checked += 1
+
+        self.assertEqual(checked, 68)
 
 
 if __name__ == "__main__":

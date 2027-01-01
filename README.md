@@ -2,7 +2,7 @@
 
 Standalone [**Mindfall™**](https://github.com/visorcraft/mindfall) [**MongrelKV™**](https://github.com/visorcraft/MongrelKV) (`.mkkv` v1/v2), **MHSP** v1/v2 (Qwen4), and **CHSP** v1/v2 (Cascade 3 / Nemotron-H) binary page loader and native cache hydrator for **stock unmodified `mlx-lm`** on Apple Silicon.
 
-See the canonical wire-format specifications and conformance vectors in [`visorcraft/MongrelKV`](https://github.com/visorcraft/MongrelKV) (`v1.0.0`) and benchmark evaluations in [`visorcraft/visorcraft-papers`](https://github.com/visorcraft/visorcraft-papers).
+See the canonical wire-format specifications and **68/68** conformance vectors in [`visorcraft/MongrelKV`](https://github.com/visorcraft/MongrelKV) (`v1.2.0`) and benchmark evaluations in [`visorcraft/visorcraft-papers`](https://github.com/visorcraft/visorcraft-papers).
 
 ## Why
 
@@ -10,7 +10,7 @@ Large hybrid and sliding-window models on Apple Silicon Macs (Qwen4-35B-A3B, Cas
 
 | Architecture | Binary Format | Disk Footprint | Hydrated `mlx-lm` Cache |
 | --- | --- | --- | --- |
-| Gemma 4 / Bolt E4B (`gemma4_text`) | `.mkkv` v1/v2 (`fa_5_11_17_23`, `l23q8_restq4`) | `5,632 B/tok` (~10.18× smaller than 24-layer BF16, ~2.91× smaller than 4-layer BF16) | Global layers `(5, 11, 17, 23)` in `KVCache`; all 20 SWA `RotatingKVCache` entries untouched/empty |
+| Gemma 4 / Bolt E4B (`gemma4_text`) | `.mkkv` v1/v2 (`fa_5_11_17_23`, `generic_global`, `l23q8_restq4`, FWHT `layer_quant_id 4/5`) | `5,632 B/tok` (`l23q8_restq4`, ~10.18× smaller than 24-layer BF16); `6,656 B/tok` (uniform `id=4` `k_int8_v_int4_g32_fwht`); `4,608 B/tok` (uniform `id=5` `k_int4_v_int4_g32_fwht`) | Global layers `(5, 11, 17, 23)` in `KVCache` (with canonical FP64 inverse FWHT on rotated V); all 20 SWA `RotatingKVCache` entries untouched/empty; `scope_id=9` (`generic_mla`) K-only pages parse/encode/verify at wire level (`layer_quant_id 6/7`) and fail closed on 2-plane `KVCache` hydration |
 | Qwen4-35B-A3B (`qwen4_exp`) | `MHSP` v1/v2 (`Int8Group32` recurrent + `Q8_0` KV) | ~3.22× smaller than FP32 `MHSP` v1 | QSA in `CacheList(KVCache, KVCache)` (`self_attn` + `QSAIndexer`); GDN & PLE in `ArraysCache` with FP32 recurrent state |
 | Cascade 3-30B-A3B (`nemotron_h`) | `CHSP` v1/v2 (`Int8Group32` recurrent + `Q8_0` KV) | ~3.42× smaller than FP32 `CHSP` v1 | Mamba-2 in `ArraysCache(2)` with FP32 SSM state; attention in `KVCache` |
 

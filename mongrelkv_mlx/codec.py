@@ -100,6 +100,8 @@ __all__ = [
     "MKKV_V2_LAYER_DESC_BYTES",
     "MKKV_VERSION_V1",
     "MKKV_VERSION_V2",
+    "MLA_B512_HEAD_DIM",
+    "MLA_B512_ROT_DIM",
     "SCOPE_LAYERS",
     "SCOPE_TO_WIRE_ID",
     "WIRE_ID_TO_SCOPE",
@@ -130,6 +132,7 @@ __all__ = [
     "Qwen4LayerState",
     "Qwen4StatePage",
     "bf16_bytes_to_f32",
+    "block_fwht_512_f32_last_dim",
     "canonical_manifest_signing_bytes",
     "compute_base_vo_fingerprint",
     "compute_combined_page_checksum",
@@ -139,6 +142,7 @@ __all__ = [
     "compute_sha256_hex",
     "compute_system_prompt_sha256",
     "decode_hybrid_kv_tensor",
+    "dequantize_mkkv_layer_kv",
     "dequantize_mkkv_tensor",
     "dequantize_recurrent_state",
     "describe_mongrelkv_capabilities",
@@ -150,6 +154,7 @@ __all__ = [
     "enforce_mongrel_kv_thinking_disabled",
     "escape_standard_cache_salt",
     "estimate_parsed_page_expanded_bytes",
+    "expected_mkkv_layer_kv_lengths",
     "extract_chat_system_prompt",
     "extract_chsp_page",
     "extract_mhsp_page",
@@ -158,8 +163,10 @@ __all__ = [
     "f16_u16_to_f32",
     "f32_to_bf16_bytes",
     "f32_to_f16_u16",
+    "fwht_f32_last_dim",
     "hydrate_prompt_cache",
     "is_global_layer",
+    "is_mla_scope",
     "load_mongrelkv_page",
     "load_trusted_local_mongrelkv_page",
     "match_tok_hist_prefix_le32",
@@ -171,6 +178,7 @@ __all__ = [
     "parse_mongrelkv_page_metadata",
     "parse_strict_json_object",
     "prepare_and_hydrate_prompt_cache",
+    "quantize_mkkv_layer_kv",
     "quantize_mkkv_tensor",
     "quantize_recurrent_state",
     "read_base_fingerprint",
@@ -231,6 +239,9 @@ STANDARD_SALT_ESCAPE_PREFIX = "standard:"
 BOLT_KV_HEADS = 2
 BOLT_LOCAL_HEAD_DIM = 256
 BOLT_GLOBAL_HEAD_DIM = 512
+MLA_B512_ROT_DIM = 512
+MLA_B512_HEAD_DIM = 576
+_F32_MAX_F64 = float(np.finfo(np.float32).max)
 
 GLOBAL_LAYERS = frozenset({5, 11, 17, 23, 29, 35, 41})
 
@@ -255,6 +266,7 @@ SCOPE_TO_WIRE_ID: Dict[str, int] = {
     "fa_plus_top17": 6,
     "top_11_23": 7,
     "generic_global": 8,
+    "generic_mla": 9,
 }
 WIRE_ID_TO_SCOPE: Dict[int, str] = {v: k for k, v in SCOPE_TO_WIRE_ID.items()}
 
@@ -407,11 +419,22 @@ class MongrelKVCompatibilityError(MongrelKVError):
 
 
 class KvQuantKind(IntEnum):
-    """MKKV tensor quantization kinds (v1 wire IDs are 0/1/2; v2 IDs are 1/2/3)."""
+    """MKKV tensor quantization kinds.
+
+    Wire IDs intentionally differ between v1 headers and v2 per-layer descriptors:
+    - v1 header `quant_id`: `0=bf16, 1=int8_g32, 2=int4_g32` (FWHT modes are v2-only).
+    - v2 per-layer `layer_quant_id`: `1=bf16, 2=int8_g32, 3=int4_g32,
+      4=k_int8_v_int4_g32_fwht, 5=k_int4_v_int4_g32_fwht,
+      6=mla_int4_g32_fwht, 7=mla_int4_g32_fwht_b512` (`0` and `>= 8` fail closed).
+    """
 
     BF16 = 0
     INT8_G32 = 1
     INT4_G32 = 2
+    K_INT8_V_INT4_G32_FWHT = 4
+    K_INT4_V_INT4_G32_FWHT = 5
+    MLA_INT4_G32_FWHT = 6
+    MLA_INT4_G32_FWHT_B512 = 7
 
     @classmethod
     def from_v1_u8(cls, value: int) -> "KvQuantKind":
@@ -431,8 +454,18 @@ class KvQuantKind(IntEnum):
             return cls.INT8_G32
         if value == 3:
             return cls.INT4_G32
+        if value == 4:
+            return cls.K_INT8_V_INT4_G32_FWHT
+        if value == 5:
+            return cls.K_INT4_V_INT4_G32_FWHT
+        if value == 6:
+            return cls.MLA_INT4_G32_FWHT
+        if value == 7:
+            return cls.MLA_INT4_G32_FWHT_B512
         raise MongrelKVValidationError(
-            f"Invalid MKKV v2 layer_quant_id {value} (expected 1=bf16, 2=int8_g32, 3=int4_g32)"
+            f"Invalid MKKV v2 layer_quant_id {value} "
+            "(expected 1=bf16, 2=int8_g32, 3=int4_g32, 4=k_int8_v_int4_g32_fwht, "
+            "5=k_int4_v_int4_g32_fwht, 6=mla_int4_g32_fwht, 7=mla_int4_g32_fwht_b512)"
         )
 
     @classmethod
@@ -444,13 +477,70 @@ class KvQuantKind(IntEnum):
             return cls.INT8_G32
         if norm == "int4_g32":
             return cls.INT4_G32
+        if norm == "k_int8_v_int4_g32_fwht":
+            return cls.K_INT8_V_INT4_G32_FWHT
+        if norm == "k_int4_v_int4_g32_fwht":
+            return cls.K_INT4_V_INT4_G32_FWHT
+        if norm == "mla_int4_g32_fwht":
+            return cls.MLA_INT4_G32_FWHT
+        if norm == "mla_int4_g32_fwht_b512":
+            return cls.MLA_INT4_G32_FWHT_B512
         raise MongrelKVValidationError(f"Unknown MKKV quantization kind {raw!r}")
 
+    @property
+    def is_v1_supported(self) -> bool:
+        return self in (KvQuantKind.BF16, KvQuantKind.INT8_G32, KvQuantKind.INT4_G32)
+
+    @property
+    def is_fwht(self) -> bool:
+        return self in (
+            KvQuantKind.K_INT8_V_INT4_G32_FWHT,
+            KvQuantKind.K_INT4_V_INT4_G32_FWHT,
+            KvQuantKind.MLA_INT4_G32_FWHT,
+            KvQuantKind.MLA_INT4_G32_FWHT_B512,
+        )
+
+    @property
+    def k_storage_quant(self) -> "KvQuantKind":
+        if self == KvQuantKind.BF16:
+            return KvQuantKind.BF16
+        if self in (KvQuantKind.INT8_G32, KvQuantKind.K_INT8_V_INT4_G32_FWHT):
+            return KvQuantKind.INT8_G32
+        return KvQuantKind.INT4_G32
+
+    @property
+    def v_storage_quant(self) -> Optional["KvQuantKind"]:
+        if self in (KvQuantKind.MLA_INT4_G32_FWHT, KvQuantKind.MLA_INT4_G32_FWHT_B512):
+            return None
+        if self == KvQuantKind.BF16:
+            return KvQuantKind.BF16
+        if self == KvQuantKind.INT8_G32:
+            return KvQuantKind.INT8_G32
+        return KvQuantKind.INT4_G32
+
     def as_v1_u8(self) -> int:
+        if not self.is_v1_supported:
+            raise MongrelKVValidationError(
+                f"MKKV quant {self.label!r} is v2-only and cannot be encoded in MKKV v1"
+            )
         return int(self.value)
 
     def as_v2_u8(self) -> int:
-        return int(self.value) + 1
+        if self == KvQuantKind.BF16:
+            return 1
+        if self == KvQuantKind.INT8_G32:
+            return 2
+        if self == KvQuantKind.INT4_G32:
+            return 3
+        if self == KvQuantKind.K_INT8_V_INT4_G32_FWHT:
+            return 4
+        if self == KvQuantKind.K_INT4_V_INT4_G32_FWHT:
+            return 5
+        if self == KvQuantKind.MLA_INT4_G32_FWHT:
+            return 6
+        if self == KvQuantKind.MLA_INT4_G32_FWHT_B512:
+            return 7
+        raise MongrelKVValidationError(f"Unsupported MKKV quant kind {self!r}")
 
     @property
     def group_size(self) -> int:
@@ -462,7 +552,17 @@ class KvQuantKind(IntEnum):
             return "bf16"
         if self == KvQuantKind.INT8_G32:
             return "int8_g32"
-        return "int4_g32"
+        if self == KvQuantKind.INT4_G32:
+            return "int4_g32"
+        if self == KvQuantKind.K_INT8_V_INT4_G32_FWHT:
+            return "k_int8_v_int4_g32_fwht"
+        if self == KvQuantKind.K_INT4_V_INT4_G32_FWHT:
+            return "k_int4_v_int4_g32_fwht"
+        if self == KvQuantKind.MLA_INT4_G32_FWHT:
+            return "mla_int4_g32_fwht"
+        if self == KvQuantKind.MLA_INT4_G32_FWHT_B512:
+            return "mla_int4_g32_fwht_b512"
+        raise MongrelKVValidationError(f"Unsupported MKKV quant kind {self!r}")
 
 
 class HybridRecurrentQuant(IntEnum):
@@ -581,9 +681,14 @@ def is_global_layer(layer_id: int) -> bool:
     return int(layer_id) in GLOBAL_LAYERS
 
 
+def is_mla_scope(scope: str) -> bool:
+    """Return True for K-only 1-plane MLA scopes (`generic_mla`, scope_id=9)."""
+    return scope == "generic_mla"
+
+
 def scope_has_local_layers(scope: str) -> bool:
     """Return True if the named MKKV scope contains any local SWA layer."""
-    if scope == "generic_global":
+    if scope in ("generic_global", "generic_mla"):
         return False
     if scope not in SCOPE_LAYERS:
         raise MongrelKVValidationError(f"Unknown MKKV scope {scope!r}")
@@ -702,16 +807,151 @@ def bf16_bytes_to_f32(
     return u32.view(np.float32).reshape(shape)
 
 
+def _require_kv_quant(quant: Any) -> KvQuantKind:
+    if not isinstance(quant, KvQuantKind):
+        raise MongrelKVValidationError(f"Invalid MKKV quant kind {quant!r}")
+    return quant
+
+
+def _require_storage_kv_quant(quant: Any) -> KvQuantKind:
+    q = _require_kv_quant(quant)
+    if not q.is_v1_supported:
+        raise MongrelKVValidationError(
+            f"MKKV quant {q.label!r} is a composite/FWHT layer quant; "
+            "use layer-level encode/dequantize APIs instead of single-plane tensor helpers"
+        )
+    return q
+
+
+def _is_power_of_two(n: int) -> bool:
+    return n > 0 and (n & (n - 1)) == 0
+
+
+def _validate_layer_quant_scope_and_head_dim(
+    scope: str, quant: KvQuantKind, head_dim: int
+) -> None:
+    quant = _require_kv_quant(quant)
+    is_mla = scope == "generic_mla"
+    if quant in (
+        KvQuantKind.K_INT8_V_INT4_G32_FWHT,
+        KvQuantKind.K_INT4_V_INT4_G32_FWHT,
+    ):
+        if is_mla:
+            raise MongrelKVValidationError(
+                f"MKKV quant {quant.label!r} is forbidden on K-only scope 'generic_mla'"
+            )
+        if head_dim < 32 or not _is_power_of_two(head_dim):
+            raise MongrelKVValidationError(
+                f"MKKV {quant.label} head_dim ({head_dim}) must be a power of 2 >= 32"
+            )
+    elif quant == KvQuantKind.MLA_INT4_G32_FWHT:
+        if not is_mla:
+            raise MongrelKVValidationError(
+                f"MKKV quant {quant.label!r} is restricted to scope 'generic_mla' (got {scope!r})"
+            )
+        if head_dim < 32 or not _is_power_of_two(head_dim):
+            raise MongrelKVValidationError(
+                f"MKKV {quant.label} head_dim ({head_dim}) must be a power of 2 >= 32"
+            )
+    elif quant == KvQuantKind.MLA_INT4_G32_FWHT_B512:
+        if not is_mla:
+            raise MongrelKVValidationError(
+                f"MKKV quant {quant.label!r} is restricted to scope 'generic_mla' (got {scope!r})"
+            )
+        if head_dim != MLA_B512_HEAD_DIM:
+            raise MongrelKVValidationError(
+                f"MKKV {quant.label} requires head_dim={MLA_B512_HEAD_DIM} (got {head_dim})"
+            )
+
+
+_FWHT_INV_SQRT_F64: Dict[int, float] = {
+    d: struct.unpack("<d", struct.pack("<Q", bits))[0]
+    for d, bits in (
+        (32, 0x3FC6A09E667F3BCC),
+        (64, 0x3FC0000000000000),
+        (128, 0x3FB6A09E667F3BCC),
+        (256, 0x3FB0000000000000),
+        (512, 0x3FA6A09E667F3BCC),
+        (1024, 0x3FA0000000000000),
+        (2048, 0x3F96A09E667F3BCC),
+        (4096, 0x3F90000000000000),
+        (8192, 0x3F86A09E667F3BCC),
+        (16384, 0x3F80000000000000),
+        (32768, 0x3F76A09E667F3BCC),
+    )
+}
+
+
+def fwht_f32_last_dim(arr: np.ndarray) -> np.ndarray:
+    """Canonical orthonormal self-inverse Sylvester FWHT along the last dimension (power of 2 in 32..=32768).
+
+    Accumulates iterative butterflies in IEEE-754 FP64 (`h = 1, 2, ..., d/2`) and scales by
+    the normative canonical binary64 `1 / sqrt(d)` constant (`spec/MKKV-v2.md` §5.4) before
+    validating `|y| <= FLT_MAX` and narrowing to FP32, matching Rust and C11 bit-for-bit.
+    """
+    f32 = np.ascontiguousarray(arr, dtype=np.float32)
+    if f32.ndim < 1:
+        raise MongrelKVValidationError("FWHT input must have at least 1 dimension")
+    d = int(f32.shape[-1])
+    inv_sqrt = _FWHT_INV_SQRT_F64.get(d)
+    if inv_sqrt is None:
+        raise MongrelKVValidationError(
+            f"FWHT head_dim ({d}) must be a power of 2 in 32..=32768"
+        )
+    if not np.all(np.isfinite(f32)):
+        raise MongrelKVValidationError("FWHT input contains non-finite value")
+    orig_shape = f32.shape
+    if f32.size == 0:
+        return f32.copy()
+    y = f32.reshape(-1, d).astype(np.float64, copy=True)
+    h = 1
+    while h < d:
+        y_view = y.reshape(-1, d // (2 * h), 2, h)
+        a = y_view[:, :, 0, :].copy()
+        b = y_view[:, :, 1, :].copy()
+        y_view[:, :, 0, :] = a + b
+        y_view[:, :, 1, :] = a - b
+        h *= 2
+    y *= inv_sqrt
+    if not np.all(np.isfinite(y)) or np.any(np.abs(y) > _F32_MAX_F64):
+        raise MongrelKVValidationError("FWHT output overflowed IEEE-754 FP32")
+    out = y.astype(np.float32)
+    if not np.all(np.isfinite(out)):
+        raise MongrelKVValidationError("FWHT output contains non-finite FP32 value")
+    return out.reshape(orig_shape)
+
+
+def block_fwht_512_f32_last_dim(arr: np.ndarray) -> np.ndarray:
+    """RoPE-safe block-diagonal FWHT `H_512 (+) I_64` for MLA `head_dim == 576` (`512 c_KV + 64 k_pe`).
+
+    Applies canonical orthonormal `H_512` to `[..., :512]` and preserves `[..., 512:576]` bit-for-bit.
+    """
+    f32 = np.ascontiguousarray(arr, dtype=np.float32)
+    if f32.ndim < 1 or int(f32.shape[-1]) != MLA_B512_HEAD_DIM:
+        raise MongrelKVValidationError(
+            f"Block-512 FWHT requires last dimension == {MLA_B512_HEAD_DIM}, got shape {f32.shape}"
+        )
+    if not np.all(np.isfinite(f32)):
+        raise MongrelKVValidationError("Block-512 FWHT input contains non-finite value")
+    if f32.size == 0:
+        return f32.copy()
+    out = np.empty_like(f32)
+    out[..., :MLA_B512_ROT_DIM] = fwht_f32_last_dim(f32[..., :MLA_B512_ROT_DIM])
+    out[..., MLA_B512_ROT_DIM:] = f32[..., MLA_B512_ROT_DIM:]
+    return out
+
+
 def _expected_mkkv_layer_lengths(
     quant: KvQuantKind, n_tokens: int, n_kv_heads: int, head_dim: int
 ) -> Tuple[int, int]:
+    quant = _require_storage_kv_quant(quant)
     if n_tokens <= 0 or n_kv_heads <= 0 or head_dim <= 0:
         raise MongrelKVValidationError(
             f"Invalid MKKV geometry n_tokens={n_tokens} n_kv_heads={n_kv_heads} head_dim={head_dim}"
         )
-    if head_dim > MAX_HEAD_DIM or head_dim % 2 != 0:
+    if head_dim > MAX_HEAD_DIM:
         raise MongrelKVValidationError(
-            f"Invalid MKKV head_dim {head_dim} (must be even and <= {MAX_HEAD_DIM})"
+            f"Invalid MKKV head_dim {head_dim} (must be in 1..={MAX_HEAD_DIM})"
         )
     n_el = n_tokens * n_kv_heads * head_dim
     if quant == KvQuantKind.BF16:
@@ -728,8 +968,139 @@ def _expected_mkkv_layer_lengths(
     return n_el // 2, scales_len
 
 
+def expected_mkkv_layer_kv_lengths(
+    scope: str, quant: KvQuantKind, n_tokens: int, n_kv_heads: int, head_dim: int
+) -> Tuple[int, int, int, int]:
+    """Return exact `(k_data_len, v_data_len, k_scales_len, v_scales_len)` for one layer."""
+    if scope not in SCOPE_TO_WIRE_ID:
+        raise MongrelKVValidationError(f"Unknown MKKV scope {scope!r}")
+    quant = _require_kv_quant(quant)
+    _validate_layer_quant_scope_and_head_dim(scope, quant, head_dim)
+    k_dlen, k_slen = _expected_mkkv_layer_lengths(
+        quant.k_storage_quant, n_tokens, n_kv_heads, head_dim
+    )
+    if scope == "generic_mla":
+        return k_dlen, 0, k_slen, 0
+    v_q = quant.v_storage_quant
+    if v_q is None:
+        raise MongrelKVValidationError(
+            f"MKKV quant '{quant.label}' has no V plane for scope {scope!r}"
+        )
+    v_dlen, v_slen = _expected_mkkv_layer_lengths(v_q, n_tokens, n_kv_heads, head_dim)
+    return k_dlen, v_dlen, k_slen, v_slen
+
+
+def quantize_mkkv_layer_kv(
+    k: np.ndarray,
+    v: Optional[np.ndarray],
+    quant: KvQuantKind,
+    scope: str = "generic_global",
+) -> Tuple[bytes, bytes, bytes, bytes]:
+    """Quantize one layer's `(k, v)` tensors (applying FWHT when dictated by `quant`)."""
+    if scope not in SCOPE_TO_WIRE_ID:
+        raise MongrelKVValidationError(f"Unknown MKKV scope {scope!r}")
+    quant = _require_kv_quant(quant)
+    k_f32 = np.ascontiguousarray(k, dtype=np.float32)
+    if k_f32.ndim != 3:
+        raise MongrelKVValidationError(
+            f"Expected 3D K tensor [n_tokens, n_kv_heads, head_dim], got {k_f32.shape}"
+        )
+    n_tok = int(k_f32.shape[0])
+    n_kv = int(k_f32.shape[1])
+    hd = int(k_f32.shape[2])
+    expected_mkkv_layer_kv_lengths(scope, quant, n_tok, n_kv, hd)
+    is_mla = scope == "generic_mla"
+    v_f32: Optional[np.ndarray] = None
+    if is_mla:
+        if v is not None:
+            raise MongrelKVValidationError(
+                "MKKV generic_mla requires v=None (K-only MLA)"
+            )
+    else:
+        if v is None:
+            raise MongrelKVValidationError(
+                f"MKKV scope {scope!r} requires non-None V tensor"
+            )
+        v_f32 = np.ascontiguousarray(v, dtype=np.float32)
+        if v_f32.shape != k_f32.shape:
+            raise MongrelKVValidationError(
+                f"MKKV K/V shape mismatch: {k_f32.shape} vs {v_f32.shape}"
+            )
+
+    if quant == KvQuantKind.MLA_INT4_G32_FWHT:
+        k_in = fwht_f32_last_dim(k_f32)
+    elif quant == KvQuantKind.MLA_INT4_G32_FWHT_B512:
+        k_in = block_fwht_512_f32_last_dim(k_f32)
+    else:
+        k_in = k_f32
+    k_data, k_scales = quantize_mkkv_tensor(k_in, quant.k_storage_quant)
+
+    if is_mla:
+        return k_data, b"", k_scales, b""
+    assert v_f32 is not None
+    v_q = quant.v_storage_quant
+    if v_q is None:
+        raise MongrelKVValidationError(
+            f"MKKV quant '{quant.label}' has no V plane for scope {scope!r}"
+        )
+    if quant in (
+        KvQuantKind.K_INT8_V_INT4_G32_FWHT,
+        KvQuantKind.K_INT4_V_INT4_G32_FWHT,
+    ):
+        v_in = fwht_f32_last_dim(v_f32)
+    else:
+        v_in = v_f32
+    v_data, v_scales = quantize_mkkv_tensor(v_in, v_q)
+    return k_data, v_data, k_scales, v_scales
+
+
+def dequantize_mkkv_layer_kv(
+    k_data: Union[bytes, bytearray, memoryview],
+    v_data: Union[bytes, bytearray, memoryview],
+    k_scales_f16: Union[bytes, bytearray, memoryview],
+    v_scales_f16: Union[bytes, bytearray, memoryview],
+    quant: KvQuantKind,
+    scope: str,
+    shape: Tuple[int, int, int],
+) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+    """Dequantize one layer's packed bytes into finite FP32 `(k, v)` (applying inverse FWHT)."""
+    if scope not in SCOPE_TO_WIRE_ID:
+        raise MongrelKVValidationError(f"Unknown MKKV scope {scope!r}")
+    if len(shape) != 3:
+        raise MongrelKVValidationError(
+            f"Expected 3D shape (n_tokens, n_kv_heads, head_dim), got {shape}"
+        )
+    quant = _require_kv_quant(quant)
+    _validate_layer_quant_scope_and_head_dim(scope, quant, shape[2])
+    is_mla = scope == "generic_mla"
+    k_arr = dequantize_mkkv_tensor(k_data, k_scales_f16, quant.k_storage_quant, shape)
+    if quant == KvQuantKind.MLA_INT4_G32_FWHT:
+        k_arr = fwht_f32_last_dim(k_arr)
+    elif quant == KvQuantKind.MLA_INT4_G32_FWHT_B512:
+        k_arr = block_fwht_512_f32_last_dim(k_arr)
+    if is_mla:
+        if len(v_data) != 0 or len(v_scales_f16) != 0:
+            raise MongrelKVValidationError(
+                "MKKV generic_mla layer must have empty V wire bytes"
+            )
+        return k_arr, None
+    v_q = quant.v_storage_quant
+    if v_q is None:
+        raise MongrelKVValidationError(
+            f"MKKV quant '{quant.label}' has no V plane for scope {scope!r}"
+        )
+    v_arr = dequantize_mkkv_tensor(v_data, v_scales_f16, v_q, shape)
+    if quant in (
+        KvQuantKind.K_INT8_V_INT4_G32_FWHT,
+        KvQuantKind.K_INT4_V_INT4_G32_FWHT,
+    ):
+        v_arr = fwht_f32_last_dim(v_arr)
+    return k_arr, v_arr
+
+
 def quantize_mkkv_tensor(arr: np.ndarray, quant: KvQuantKind) -> Tuple[bytes, bytes]:
     """Pack a contiguous FP32 tensor into canonical MKKV `(data, scales_f16)` bytes."""
+    quant = _require_storage_kv_quant(quant)
     f32 = np.ascontiguousarray(arr, dtype=np.float32)
     if not np.all(np.isfinite(f32)):
         raise MongrelKVValidationError(
@@ -773,6 +1144,7 @@ def validate_mkkv_tensor_bytes(
     shape: Tuple[int, int, int],
 ) -> None:
     """Validate canonical MKKV wire bytes without allocating an FP32 tensor (fail closed)."""
+    quant = _require_storage_kv_quant(quant)
     if len(shape) != 3:
         raise MongrelKVValidationError(
             f"Expected 3D shape (n_tokens, n_kv_heads, head_dim), got {shape}"
@@ -822,6 +1194,7 @@ def dequantize_mkkv_tensor(
     shape: Tuple[int, int, int],
 ) -> np.ndarray:
     """Dequantize canonical MKKV `(data, scales_f16)` bytes to finite FP32 `[T, H_kv, D]`."""
+    quant = _require_storage_kv_quant(quant)
     if len(shape) != 3:
         raise MongrelKVValidationError(
             f"Expected 3D shape (n_tokens, n_kv_heads, head_dim), got {shape}"
@@ -855,11 +1228,9 @@ def dequantize_mkkv_tensor(
             )
         out = (q_i8.astype(np.float32) * scales[:, None]).reshape(shape)
     else:
-        packed = np.frombuffer(data, dtype=np.uint8)
-        lo = (packed & np.uint8(0x0F)).astype(np.int8)
-        hi = ((packed >> np.uint8(4)) & np.uint8(0x0F)).astype(np.int8)
-        lo = np.where(lo >= 8, lo - 16, lo)
-        hi = np.where(hi >= 8, hi - 16, hi)
+        u = np.frombuffer(data, dtype=np.uint8) ^ np.uint8(0x88)
+        lo = (u & np.uint8(0x0F)).astype(np.int8) - np.int8(8)
+        hi = (u >> np.uint8(4)).astype(np.int8) - np.int8(8)
         n_el = shape[0] * shape[1] * shape[2]
         q_i8 = np.empty(n_el, dtype=np.int8)
         q_i8[0::2] = lo
@@ -913,12 +1284,9 @@ def encode_hybrid_kv_tensor(
     underflow = (amax > 0.0) & ((scales_u16 & np.uint16(0x7FFF)) == 0)
     scales_u16 = np.where(underflow, np.uint16(0x0001), scales_u16)
     scales_eff = scales_u16.view("<f2").astype(np.float32)[:, None]
-    safe_s = np.where(scales_eff > 0.0, scales_eff, np.float32(1.0))
-    q_i8 = np.where(
-        scales_eff > 0.0,
-        np.clip(np.rint(blocks / safe_s), -127.0, 127.0),
-        0.0,
-    ).astype(np.int8)
+    scaled = np.zeros_like(blocks, dtype=np.float32)
+    np.divide(blocks, scales_eff, out=scaled, where=scales_eff > 0.0)
+    q_i8 = np.clip(np.rint(scaled), -127.0, 127.0).astype(np.int8)
     n_blocks = blocks.shape[0]
     out = np.empty((n_blocks, 34), dtype=np.uint8)
     out[:, :2] = scales_u16.view(np.uint8).reshape(n_blocks, 2)
@@ -2343,8 +2711,9 @@ def _format_ceiling_error(
 
 
 def _mkkv_page_decoded_fp32_bytes(page: MongrelKVPage) -> int:
+    planes = 1 if page.is_mla else 2
     return sum(
-        page.n_tokens * page.n_kv_heads * lv.head_dim * 2 * 4 for lv in page.layers
+        page.n_tokens * page.n_kv_heads * lv.head_dim * planes * 4 for lv in page.layers
     )
 
 
@@ -2994,19 +3363,43 @@ class MongrelKVLayer:
     v_scales_f16: Union[bytes, memoryview] = b""
 
     def dequantize(
-        self, n_tokens: int, n_kv_heads: int
-    ) -> Tuple[np.ndarray, np.ndarray]:
-        """Materialize finite FP32 `(K, V)` arrays of shape `[T, H_kv, D]`."""
-        if self.k is not None and self.v is not None:
+        self, n_tokens: int, n_kv_heads: int, *, scope: Optional[str] = None
+    ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+        """Materialize finite FP32 `(K, V)` arrays of shape `[T, H_kv, D]` (`V` is `None` for K-only MLA)."""
+        if scope is not None:
+            if scope not in SCOPE_TO_WIRE_ID:
+                raise MongrelKVValidationError(f"Unknown MKKV scope {scope!r}")
+            _validate_layer_quant_scope_and_head_dim(scope, self.quant, self.head_dim)
+        if self.k is not None:
+            if scope is not None:
+                if scope == "generic_mla" and self.v is not None:
+                    raise MongrelKVValidationError(
+                        f"MKKV MLA layer {self.layer_id} must have v=None"
+                    )
+                if scope != "generic_mla" and self.v is None:
+                    raise MongrelKVValidationError(
+                        f"MKKV non-MLA layer {self.layer_id} is missing V tensor"
+                    )
             return self.k, self.v
-        if self.k_data is None or self.v_data is None:
+        if self.k_data is None:
             raise MongrelKVValidationError(
                 f"MKKV layer {self.layer_id} has neither decoded tensors nor raw wire data"
             )
         shape = (n_tokens, n_kv_heads, self.head_dim)
-        return (
-            dequantize_mkkv_tensor(self.k_data, self.k_scales_f16, self.quant, shape),
-            dequantize_mkkv_tensor(self.v_data, self.v_scales_f16, self.quant, shape),
+        ks = self.k_scales_f16 if self.k_scales_f16 is not None else b""
+        vd = self.v_data if self.v_data is not None else b""
+        vs = self.v_scales_f16 if self.v_scales_f16 is not None else b""
+        if scope is not None:
+            eff_scope = scope
+        else:
+            is_mla_layer = (
+                self.quant
+                in (KvQuantKind.MLA_INT4_G32_FWHT, KvQuantKind.MLA_INT4_G32_FWHT_B512)
+                or (len(vd) == 0 and len(vs) == 0 and not self.quant.is_fwht)
+            )
+            eff_scope = "generic_mla" if is_mla_layer else "generic_global"
+        return dequantize_mkkv_layer_kv(
+            self.k_data, vd, ks, vs, self.quant, eff_scope, shape
         )
 
 
@@ -3028,6 +3421,10 @@ class MongrelKVPage:
         return MKKV_MAGIC
 
     @property
+    def is_mla(self) -> bool:
+        return self.scope == "generic_mla"
+
+    @property
     def layer_ids(self) -> Tuple[int, ...]:
         return tuple(layer.layer_id for layer in self.layers)
 
@@ -3037,24 +3434,61 @@ class MongrelKVPage:
 
     @property
     def has_decoded_tensors(self) -> bool:
+        if self.is_mla:
+            return all(layer.k is not None and layer.v is None for layer in self.layers)
         return all(layer.k is not None and layer.v is not None for layer in self.layers)
 
     def validate_numeric(self) -> None:
         """Validate canonical wire numeric invariants for all layers with zero FP32 allocation."""
         for lv in self.layers:
-            if lv.k is not None and lv.v is not None:
+            shape = (self.n_tokens, self.n_kv_heads, lv.head_dim)
+            _validate_layer_quant_scope_and_head_dim(self.scope, lv.quant, lv.head_dim)
+            if self.is_mla:
+                if lv.k is not None:
+                    if lv.v is not None:
+                        raise MongrelKVValidationError(
+                            f"MKKV MLA layer {lv.layer_id} must have v=None"
+                        )
+                    if not np.all(np.isfinite(lv.k)):
+                        raise MongrelKVValidationError(
+                            f"MKKV MLA layer {lv.layer_id} contains non-finite decoded tensor"
+                        )
+                elif lv.k_data is not None:
+                    if (lv.v_data is not None and len(lv.v_data) != 0) or (
+                        lv.v_scales_f16 is not None and len(lv.v_scales_f16) != 0
+                    ):
+                        raise MongrelKVValidationError(
+                            f"MKKV MLA layer {lv.layer_id} must have empty V wire bytes"
+                        )
+                    ks = lv.k_scales_f16 if lv.k_scales_f16 is not None else b""
+                    validate_mkkv_tensor_bytes(
+                        lv.k_data, ks, lv.quant.k_storage_quant, shape
+                    )
+                else:
+                    raise MongrelKVValidationError(
+                        f"MKKV MLA layer {lv.layer_id} has neither decoded K nor raw wire data"
+                    )
+            elif lv.k is not None and lv.v is not None:
                 if not np.all(np.isfinite(lv.k)) or not np.all(np.isfinite(lv.v)):
                     raise MongrelKVValidationError(
                         f"MKKV layer {lv.layer_id} contains non-finite decoded tensor"
                     )
-                continue
-            if lv.k_data is None or lv.v_data is None:
+            elif lv.k_data is not None and lv.v_data is not None:
+                ks = lv.k_scales_f16 if lv.k_scales_f16 is not None else b""
+                vs = lv.v_scales_f16 if lv.v_scales_f16 is not None else b""
+                v_q = lv.quant.v_storage_quant
+                if v_q is None:
+                    raise MongrelKVValidationError(
+                        f"MKKV layer {lv.layer_id} quant '{lv.quant.label}' has no V plane"
+                    )
+                validate_mkkv_tensor_bytes(
+                    lv.k_data, ks, lv.quant.k_storage_quant, shape
+                )
+                validate_mkkv_tensor_bytes(lv.v_data, vs, v_q, shape)
+            else:
                 raise MongrelKVValidationError(
                     f"MKKV layer {lv.layer_id} has neither decoded tensors nor raw wire data"
                 )
-            shape = (self.n_tokens, self.n_kv_heads, lv.head_dim)
-            validate_mkkv_tensor_bytes(lv.k_data, lv.k_scales_f16, lv.quant, shape)
-            validate_mkkv_tensor_bytes(lv.v_data, lv.v_scales_f16, lv.quant, shape)
 
 
 def encode_mkkv_v1(
@@ -3062,23 +3496,29 @@ def encode_mkkv_v1(
     scope: str,
     quant: Union[KvQuantKind, str],
     n_tokens: int,
-    layers_kv: Mapping[int, Tuple[np.ndarray, np.ndarray]],
+    layers_kv: Mapping[int, Tuple[np.ndarray, Optional[np.ndarray]]],
     n_kv_heads: int = BOLT_KV_HEADS,
     strict_bolt_geometry: bool = False,
     max_blob_bytes: Optional[int] = None,
     max_decoded_bytes: Optional[int] = None,
 ) -> bytes:
-    """Encode layer KV tensors `{layer_id: (k, v)}` into canonical MKKV v1 bytes."""
+    """Encode layer KV tensors `{layer_id: (k, v)}` (or `(k, None)` for `generic_mla`) into canonical MKKV v1 bytes."""
     eff_max_blob = resolve_max_blob_bytes(max_blob_bytes)
     eff_max_decoded = resolve_max_decoded_bytes(max_decoded_bytes)
     if scope not in SCOPE_TO_WIRE_ID:
         raise MongrelKVValidationError(f"Unknown MKKV scope {scope!r}")
-    is_generic_global = scope == "generic_global"
+    is_mla = scope == "generic_mla"
+    is_generic_global = scope in ("generic_global", "generic_mla")
+    planes = 1 if is_mla else 2
     if is_generic_global and strict_bolt_geometry:
         raise MongrelKVValidationError(
-            "MKKV scope 'generic_global' (scope_id=8) is rejected under strict_bolt_geometry=True"
+            f"MKKV scope {scope!r} (scope_id={SCOPE_TO_WIRE_ID[scope]}) is rejected under strict_bolt_geometry=True"
         )
     qkind = quant if isinstance(quant, KvQuantKind) else KvQuantKind.from_str(quant)
+    if not qkind.is_v1_supported:
+        raise MongrelKVValidationError(
+            f"MKKV v1 does not support v2-only FWHT quant {qkind.label!r}; use encode_mkkv_v2"
+        )
     if n_tokens <= 0 or n_kv_heads <= 0:
         raise MongrelKVValidationError("MKKV n_tokens and n_kv_heads must be >= 1")
     if strict_bolt_geometry and n_kv_heads != BOLT_KV_HEADS:
@@ -3095,7 +3535,7 @@ def encode_mkkv_v1(
                 f"MKKV v1 encode received layers outside scope {scope!r}: {extra}"
             )
 
-    prepared_v1: List[Tuple[int, int, bool, np.ndarray, np.ndarray]] = []
+    prepared_v1: List[Tuple[int, int, bool, np.ndarray, Optional[np.ndarray]]] = []
     total_decoded_bytes = 0
     total_wire_bytes = MKKV_HEADER_BYTES
     for lid in exp_layers:
@@ -3103,11 +3543,26 @@ def encode_mkkv_v1(
             raise MongrelKVValidationError(f"Missing layer {lid} for scope {scope!r}")
         k_arr, v_arr = layers_kv[lid]
         k_f32 = np.ascontiguousarray(k_arr, dtype=np.float32)
-        v_f32 = np.ascontiguousarray(v_arr, dtype=np.float32)
-        if k_f32.ndim != 3 or k_f32.shape != v_f32.shape:
-            raise MongrelKVValidationError(
-                f"Layer {lid} K/V shape mismatch: {k_f32.shape} vs {v_f32.shape}"
-            )
+        if is_mla:
+            if v_arr is not None:
+                raise MongrelKVValidationError(
+                    f"MKKV v1 generic_mla layer {lid} requires v=None (K-only MLA)"
+                )
+            v_f32: Optional[np.ndarray] = None
+            if k_f32.ndim != 3:
+                raise MongrelKVValidationError(
+                    f"Layer {lid} K must be 3D [n_tokens, n_kv_heads, head_dim], got {k_f32.shape}"
+                )
+        else:
+            if v_arr is None:
+                raise MongrelKVValidationError(
+                    f"MKKV v1 non-MLA layer {lid} requires non-None V tensor"
+                )
+            v_f32 = np.ascontiguousarray(v_arr, dtype=np.float32)
+            if k_f32.ndim != 3 or k_f32.shape != v_f32.shape:
+                raise MongrelKVValidationError(
+                    f"Layer {lid} K/V shape mismatch: {k_f32.shape} vs {v_f32.shape}"
+                )
         if k_f32.shape[0] != n_tokens or k_f32.shape[1] != n_kv_heads:
             raise MongrelKVValidationError(
                 f"Layer {lid} shape {k_f32.shape} mismatches ({n_tokens}, {n_kv_heads}, D)"
@@ -3123,8 +3578,10 @@ def encode_mkkv_v1(
         exp_dlen, exp_slen = _expected_mkkv_layer_lengths(
             qkind, n_tokens, n_kv_heads, hd
         )
-        total_decoded_bytes += n_tokens * n_kv_heads * hd * 2 * 4
-        total_wire_bytes += MKKV_V1_LAYER_DESC_BYTES + 2 * exp_dlen + 2 * exp_slen
+        total_decoded_bytes += n_tokens * n_kv_heads * hd * planes * 4
+        total_wire_bytes += (
+            MKKV_V1_LAYER_DESC_BYTES + planes * exp_dlen + planes * exp_slen
+        )
         prepared_v1.append((lid, hd, is_glob, k_f32, v_f32))
     if total_decoded_bytes > eff_max_decoded:
         raise MongrelKVValidationError(
@@ -3157,7 +3614,11 @@ def encode_mkkv_v1(
     )
     for lid, hd, is_glob, k_f32, v_f32 in prepared_v1:
         k_data, k_scales = quantize_mkkv_tensor(k_f32, qkind)
-        v_data, v_scales = quantize_mkkv_tensor(v_f32, qkind)
+        if is_mla:
+            v_data, v_scales = b"", b""
+        else:
+            assert v_f32 is not None
+            v_data, v_scales = quantize_mkkv_tensor(v_f32, qkind)
         out.extend(
             struct.pack(
                 MKKV_V1_LAYER_DESC_FMT,
@@ -3182,22 +3643,24 @@ def encode_mkkv_v2(
     *,
     scope: str,
     n_tokens: int,
-    layers_kv: Mapping[int, Tuple[np.ndarray, np.ndarray]],
+    layers_kv: Mapping[int, Tuple[np.ndarray, Optional[np.ndarray]]],
     layer_quants: Mapping[int, Union[KvQuantKind, str]],
     n_kv_heads: int = BOLT_KV_HEADS,
     strict_bolt_geometry: bool = False,
     max_blob_bytes: Optional[int] = None,
     max_decoded_bytes: Optional[int] = None,
 ) -> bytes:
-    """Encode mixed per-layer precision KV tensors into canonical MKKV v2 bytes."""
+    """Encode mixed per-layer precision KV tensors (or `(k, None)` for `generic_mla`) into canonical MKKV v2 bytes."""
     eff_max_blob = resolve_max_blob_bytes(max_blob_bytes)
     eff_max_decoded = resolve_max_decoded_bytes(max_decoded_bytes)
     if scope not in SCOPE_TO_WIRE_ID:
         raise MongrelKVValidationError(f"Unknown MKKV scope {scope!r}")
-    is_generic_global = scope == "generic_global"
+    is_mla = scope == "generic_mla"
+    is_generic_global = scope in ("generic_global", "generic_mla")
+    planes = 1 if is_mla else 2
     if is_generic_global and strict_bolt_geometry:
         raise MongrelKVValidationError(
-            "MKKV scope 'generic_global' (scope_id=8) is rejected under strict_bolt_geometry=True"
+            f"MKKV scope {scope!r} (scope_id={SCOPE_TO_WIRE_ID[scope]}) is rejected under strict_bolt_geometry=True"
         )
     if n_tokens <= 0 or n_kv_heads <= 0:
         raise MongrelKVValidationError("MKKV v2 n_tokens and n_kv_heads must be >= 1")
@@ -3210,7 +3673,7 @@ def encode_mkkv_v2(
         exp_set = set(exp_layers)
         if set(layer_quants.keys()) != exp_set:
             raise MongrelKVValidationError(
-                "MKKV v2 generic_global layer_quants keys must match layers_kv keys exactly"
+                "MKKV v2 generic_global/mla layer_quants keys must match layers_kv keys exactly"
             )
     else:
         exp_layers = SCOPE_LAYERS[scope]
@@ -3222,7 +3685,7 @@ def encode_mkkv_v2(
                 f"MKKV v2 layers outside scope {scope!r}: quants={extra_q}, kv={extra_kv}"
             )
 
-    prepared_v2: List[Tuple[int, int, KvQuantKind, np.ndarray, np.ndarray]] = []
+    prepared_v2: List[Tuple[int, int, KvQuantKind, np.ndarray, Optional[np.ndarray]]] = []
     total_decoded_bytes = 0
     total_wire_bytes = MKKV_HEADER_BYTES
     for lid in exp_layers:
@@ -3234,11 +3697,26 @@ def encode_mkkv_v2(
         lq = raw_q if isinstance(raw_q, KvQuantKind) else KvQuantKind.from_str(raw_q)
         k_arr, v_arr = layers_kv[lid]
         k_f32 = np.ascontiguousarray(k_arr, dtype=np.float32)
-        v_f32 = np.ascontiguousarray(v_arr, dtype=np.float32)
-        if k_f32.ndim != 3 or k_f32.shape != v_f32.shape:
-            raise MongrelKVValidationError(
-                f"Layer {lid} K/V shape mismatch: {k_f32.shape} vs {v_f32.shape}"
-            )
+        if is_mla:
+            if v_arr is not None:
+                raise MongrelKVValidationError(
+                    f"MKKV v2 generic_mla layer {lid} requires v=None (K-only MLA)"
+                )
+            v_f32: Optional[np.ndarray] = None
+            if k_f32.ndim != 3:
+                raise MongrelKVValidationError(
+                    f"Layer {lid} K must be 3D [n_tokens, n_kv_heads, head_dim], got {k_f32.shape}"
+                )
+        else:
+            if v_arr is None:
+                raise MongrelKVValidationError(
+                    f"MKKV v2 non-MLA layer {lid} requires non-None V tensor"
+                )
+            v_f32 = np.ascontiguousarray(v_arr, dtype=np.float32)
+            if k_f32.ndim != 3 or k_f32.shape != v_f32.shape:
+                raise MongrelKVValidationError(
+                    f"Layer {lid} K/V shape mismatch: {k_f32.shape} vs {v_f32.shape}"
+                )
         if k_f32.shape[0] != n_tokens or k_f32.shape[1] != n_kv_heads:
             raise MongrelKVValidationError(
                 f"Layer {lid} shape {k_f32.shape} mismatches ({n_tokens}, {n_kv_heads}, D)"
@@ -3251,11 +3729,17 @@ def encode_mkkv_v2(
                 raise MongrelKVValidationError(
                     f"Bolt E4B layer {lid} head_dim {hd} != expected {exp_hd}"
                 )
-        exp_dlen, exp_slen = _expected_mkkv_layer_lengths(
-            lq, n_tokens, n_kv_heads, hd
+        exp_k_dlen, exp_v_dlen, exp_k_slen, exp_v_slen = expected_mkkv_layer_kv_lengths(
+            scope, lq, n_tokens, n_kv_heads, hd
         )
-        total_decoded_bytes += n_tokens * n_kv_heads * hd * 2 * 4
-        total_wire_bytes += MKKV_V2_LAYER_DESC_BYTES + 2 * exp_dlen + 2 * exp_slen
+        total_decoded_bytes += n_tokens * n_kv_heads * hd * planes * 4
+        total_wire_bytes += (
+            MKKV_V2_LAYER_DESC_BYTES
+            + exp_k_dlen
+            + exp_v_dlen
+            + exp_k_slen
+            + exp_v_slen
+        )
         prepared_v2.append((lid, hd, lq, k_f32, v_f32))
     if total_decoded_bytes > eff_max_decoded:
         raise MongrelKVValidationError(
@@ -3287,8 +3771,9 @@ def encode_mkkv_v2(
         )
     )
     for lid, hd, lq, k_f32, v_f32 in prepared_v2:
-        k_data, k_scales = quantize_mkkv_tensor(k_f32, lq)
-        v_data, v_scales = quantize_mkkv_tensor(v_f32, lq)
+        k_data, v_data, k_scales, v_scales = quantize_mkkv_layer_kv(
+            k_f32, v_f32, lq, scope=scope
+        )
         out.extend(
             struct.pack(
                 MKKV_V2_LAYER_DESC_FMT,
@@ -3369,15 +3854,17 @@ def parse_mkkv(
     if scope_id not in WIRE_ID_TO_SCOPE:
         raise MongrelKVValidationError(f"Unknown MKKV scope_id {scope_id}")
     scope = WIRE_ID_TO_SCOPE[scope_id]
-    is_generic_global = scope == "generic_global"
+    is_mla = scope == "generic_mla"
+    is_generic_global = scope in ("generic_global", "generic_mla")
+    planes = 1 if is_mla else 2
     if is_generic_global:
         if strict_bolt_geometry:
             raise MongrelKVValidationError(
-                "MKKV scope 'generic_global' (scope_id=8) is rejected under strict_bolt_geometry=True"
+                f"MKKV scope {scope!r} (scope_id={scope_id}) is rejected under strict_bolt_geometry=True"
             )
         if not (1 <= n_layers <= MKKV_MAX_GENERIC_LAYERS):
             raise MongrelKVValidationError(
-                f"MKKV generic_global n_layers ({n_layers}) must be in 1..={MKKV_MAX_GENERIC_LAYERS}"
+                f"MKKV {scope} n_layers ({n_layers}) must be in 1..={MKKV_MAX_GENERIC_LAYERS}"
             )
         exp_layers: Optional[Tuple[int, ...]] = None
     else:
@@ -3484,23 +3971,23 @@ def parse_mkkv(
                 raise MongrelKVValidationError(
                     f"MKKV layer {lid} head_dim ({hd}) != expected Bolt E4B {exp_hd}"
                 )
-        exp_data_len, exp_scales_len = _expected_mkkv_layer_lengths(
-            lq, n_tokens, n_kv_heads, hd
+        exp_k_dlen, exp_v_dlen, exp_k_slen, exp_v_slen = expected_mkkv_layer_kv_lengths(
+            scope, lq, n_tokens, n_kv_heads, hd
         )
-        if k_len != exp_data_len or v_len != exp_data_len:
+        if k_len != exp_k_dlen or v_len != exp_v_dlen:
             raise MongrelKVValidationError(
-                f"MKKV layer {lid} k/v byte lengths ({k_len}/{v_len}) != expected {exp_data_len}"
+                f"MKKV layer {lid} k/v byte lengths ({k_len}/{v_len}) != expected {exp_k_dlen}/{exp_v_dlen}"
             )
-        if ks_len != exp_scales_len or vs_len != exp_scales_len:
+        if ks_len != exp_k_slen or vs_len != exp_v_slen:
             raise MongrelKVValidationError(
-                f"MKKV layer {lid} scale byte lengths ({ks_len}/{vs_len}) != expected {exp_scales_len}"
+                f"MKKV layer {lid} scale byte lengths ({ks_len}/{vs_len}) != expected {exp_k_slen}/{exp_v_slen}"
             )
         need = k_len + v_len + ks_len + vs_len
         if pos + need > data_len:
             raise MongrelKVValidationError(
                 f"MKKV layer {lid} truncated payload: need {need} bytes at offset {pos}"
             )
-        layer_decoded = n_tokens * n_kv_heads * hd * 2 * 4
+        layer_decoded = n_tokens * n_kv_heads * hd * planes * 4
         total_decoded_bytes += layer_decoded
         k_start = pos
         v_start = k_start + k_len
@@ -3544,8 +4031,9 @@ def parse_mkkv(
         ks_view = mv[kss : kss + ksl]
         vs_view = mv[vss : vss + vsl]
         if decode_tensors:
-            k_f32 = dequantize_mkkv_tensor(k_view, ks_view, lq, shape)
-            v_f32 = dequantize_mkkv_tensor(v_view, vs_view, lq, shape)
+            k_f32, v_f32 = dequantize_mkkv_layer_kv(
+                k_view, v_view, ks_view, vs_view, lq, scope, shape
+            )
             layers.append(
                 MongrelKVLayer(
                     layer_id=lid,
@@ -3558,8 +4046,14 @@ def parse_mkkv(
             )
         else:
             if validate_numeric:
-                validate_mkkv_tensor_bytes(k_view, ks_view, lq, shape)
-                validate_mkkv_tensor_bytes(v_view, vs_view, lq, shape)
+                validate_mkkv_tensor_bytes(k_view, ks_view, lq.k_storage_quant, shape)
+                if not is_mla:
+                    v_q = lq.v_storage_quant
+                    if v_q is None:
+                        raise MongrelKVValidationError(
+                            f"MKKV layer {lid} quant '{lq.label}' has no V plane"
+                        )
+                    validate_mkkv_tensor_bytes(v_view, vs_view, v_q, shape)
             layers.append(
                 MongrelKVLayer(
                     layer_id=lid,
@@ -6730,18 +7224,17 @@ if _HAS_MLX:
         m_exp = mx.array(0x7C00, dtype=mx.uint16)
         zero_u16 = mx.array(0, dtype=mx.uint16)
         zero_u8 = mx.array(0, dtype=mx.uint8)
+        xor_mask = mx.array(0x88, dtype=mx.uint8)
         m_lo = mx.array(0x0F, dtype=mx.uint8)
         s_hi = mx.array(4, dtype=mx.uint8)
         eight_i8 = mx.array(8, dtype=mx.int8)
-        sixteen_i8 = mx.array(16, dtype=mx.int8)
         bad_scale = mx.any(
             ((s_u16 & m_sign) != zero_u16) | ((s_u16 & m_exp) == m_exp)
         )
         bad_z = mx.any((s_u16 == zero_u16) & (packed != zero_u8))
-        lo = (packed & m_lo).astype(mx.int8)
-        hi = ((packed >> s_hi) & m_lo).astype(mx.int8)
-        lo = mx.where(lo >= eight_i8, lo - sixteen_i8, lo)
-        hi = mx.where(hi >= eight_i8, hi - sixteen_i8, hi)
+        u = mx.bitwise_xor(packed, xor_mask)
+        lo = (u & m_lo).astype(mx.int8) - eight_i8
+        hi = (u >> s_hi).astype(mx.int8) - eight_i8
         q = mx.stack([lo, hi], axis=-1).reshape(-1, 32)
         out = q.astype(mx.float32) * s_f16.astype(mx.float32)
         return out, ~(bad_scale | bad_z)
@@ -8402,6 +8895,25 @@ def _hydrate_mkkv(
     hydrated_cache_store: Optional[Tuple[MongrelKVPageCache, Any]] = None,
 ) -> MongrelKVHydrationResult:
     _require_mlx()
+    if page.scope not in SCOPE_TO_WIRE_ID:
+        raise MongrelKVValidationError(f"Unknown MKKV scope {page.scope!r}")
+    if not page.layers:
+        raise MongrelKVValidationError("MKKV page contains zero layers")
+    if page.is_mla:
+        raise MongrelKVCompatibilityError(
+            "MKKV generic_mla (scope_id=9) K-only MLA pages are not supported by standard MLX KVCache hydration"
+        )
+    for lv in page.layers:
+        if lv.quant in (
+            KvQuantKind.MLA_INT4_G32_FWHT,
+            KvQuantKind.MLA_INT4_G32_FWHT_B512,
+        ):
+            raise MongrelKVCompatibilityError(
+                f"MKKV layer {lv.layer_id} uses MLA quant {lv.quant.label!r} unsupported by standard MLX KVCache hydration"
+            )
+        expected_mkkv_layer_kv_lengths(
+            page.scope, lv.quant, page.n_tokens, page.n_kv_heads, lv.head_dim
+        )
     if _is_looped_model(model):
         raise MongrelKVCompatibilityError(
             "MKKV hydration is unsupported for looped/recurrent-depth models"
@@ -8637,12 +9149,22 @@ def _hydrate_mkkv(
             shape_thd = (page.n_tokens, page.n_kv_heads, lv.head_dim)
             ks = lv.k_scales_f16 if lv.k_scales_f16 is not None else b""
             vs = lv.v_scales_f16 if lv.v_scales_f16 is not None else b""
+            k_q = lv.quant.k_storage_quant
+            v_q = lv.quant.v_storage_quant
+            if v_q is None:
+                raise MongrelKVCompatibilityError(
+                    f"MKKV layer {lid} quant {lv.quant.label!r} has no V plane"
+                )
+            v_needs_fwht = lv.quant in (
+                KvQuantKind.K_INT8_V_INT4_G32_FWHT,
+                KvQuantKind.K_INT4_V_INT4_G32_FWHT,
+            )
 
             if delta_pos == 0 and lv.k_data is not None:
                 k_mx, k_needs_check = _stage_mkkv_quant_wire_mx(
                     lv.k_data,
                     ks,
-                    lv.quant,
+                    k_q,
                     shape_thd,
                     dtype,
                     token_start=source_token_start,
@@ -8655,7 +9177,7 @@ def _hydrate_mkkv(
                 if lv.k is not None:
                     k_np = lv.k[source_token_start : source_token_start + load_tokens]
                 elif lv.k_data is not None:
-                    k_full = dequantize_mkkv_tensor(lv.k_data, ks, lv.quant, shape_thd)
+                    k_full = dequantize_mkkv_tensor(lv.k_data, ks, k_q, shape_thd)
                     k_np = k_full[source_token_start : source_token_start + load_tokens]
                 else:
                     raise MongrelKVValidationError(
@@ -8696,12 +9218,12 @@ def _hydrate_mkkv(
                 k_mx = _cast_mx_lazy(np.transpose(k_np, (1, 0, 2))[None, ...], dtype)
                 check_list_mkkv.append(k_mx)
 
-            # V is never RoPE-rebased, so wire bytes ALWAYS stage directly on MLX device!
-            if lv.v_data is not None:
+            # Non-FWHT V wire bytes stage directly on MLX device; FWHT V applies exact FP64 inverse H_d first.
+            if lv.v_data is not None and not v_needs_fwht:
                 v_mx, v_needs_check = _stage_mkkv_quant_wire_mx(
                     lv.v_data,
                     vs,
-                    lv.quant,
+                    v_q,
                     shape_thd,
                     dtype,
                     token_start=source_token_start,
@@ -8710,15 +9232,31 @@ def _hydrate_mkkv(
                 )
                 if v_needs_check:
                     check_list_mkkv.append(v_mx)
-            else:
-                if lv.v is not None:
-                    v_np = lv.v[source_token_start : source_token_start + load_tokens]
-                else:
-                    raise MongrelKVValidationError(
-                        f"MKKV layer {lid} has neither decoded V tensor nor raw wire bytes"
-                    )
+            elif lv.v is not None:
+                v_np = lv.v[source_token_start : source_token_start + load_tokens]
                 v_mx = _cast_mx_lazy(np.transpose(v_np, (1, 0, 2))[None, ...], dtype)
                 check_list_mkkv.append(v_mx)
+            elif lv.v_data is not None:
+                # FWHT V path (`layer_quant_id 4/5`): dequantize needed token slice and apply exact FP64 H_d.
+                row_el = page.n_kv_heads * lv.head_dim
+                g_per_row = row_el // 32
+                d_start = (source_token_start * row_el) // 2
+                d_end = ((source_token_start + load_tokens) * row_el) // 2
+                s_start = source_token_start * g_per_row * 2
+                s_end = (source_token_start + load_tokens) * g_per_row * 2
+                v_rot = dequantize_mkkv_tensor(
+                    lv.v_data[d_start:d_end],
+                    vs[s_start:s_end],
+                    v_q,
+                    (load_tokens, page.n_kv_heads, lv.head_dim),
+                )
+                v_np = fwht_f32_last_dim(v_rot)
+                v_mx = _cast_mx_lazy(np.transpose(v_np, (1, 0, 2))[None, ...], dtype)
+                check_list_mkkv.append(v_mx)
+            else:
+                raise MongrelKVValidationError(
+                    f"MKKV layer {lid} has neither decoded V tensor nor raw wire bytes"
+                )
 
             staged.append((lid, k_mx, v_mx))
 
@@ -9809,6 +10347,26 @@ def prepare_and_hydrate_prompt_cache(
     origin = _resolve_captured_token_origin(page, captured_token_origin)
     delta_pos = pos_offset - origin
     inner = page.page if isinstance(page, LoadedMongrelKVPage) else page
+    if isinstance(inner, MongrelKVPage):
+        if inner.scope not in SCOPE_TO_WIRE_ID:
+            raise MongrelKVValidationError(f"Unknown MKKV scope {inner.scope!r}")
+        if not inner.layers:
+            raise MongrelKVValidationError("MKKV page contains zero layers")
+        if inner.is_mla:
+            raise MongrelKVCompatibilityError(
+                "MKKV generic_mla (scope_id=9) K-only MLA pages are not supported by standard MLX KVCache hydration"
+            )
+        for lv in inner.layers:
+            if lv.quant in (
+                KvQuantKind.MLA_INT4_G32_FWHT,
+                KvQuantKind.MLA_INT4_G32_FWHT_B512,
+            ):
+                raise MongrelKVCompatibilityError(
+                    f"MKKV layer {lv.layer_id} uses MLA quant {lv.quant.label!r} unsupported by standard MLX KVCache hydration"
+                )
+            expected_mkkv_layer_kv_lengths(
+                inner.scope, lv.quant, inner.n_tokens, inner.n_kv_heads, lv.head_dim
+            )
     tokens = [int(t) for t in prompt_tokens]
     if pos_offset > 0 or delta_pos != 0:
         if not isinstance(inner, MongrelKVPage):
@@ -9958,6 +10516,10 @@ def extract_mkkv_page(
             f"Model arch {caps.arch_family!r} does not support MKKV extraction"
         )
     eff_scope = scope or caps.supported_mkkv_scopes[0]
+    if eff_scope == "generic_mla":
+        raise MongrelKVCompatibilityError(
+            "extract_mkkv_page does not support K-only generic_mla (scope_id=9) on standard MLX attention caches"
+        )
     if eff_scope == "generic_global":
         if strict_bolt_geometry:
             raise MongrelKVValidationError(
@@ -9981,6 +10543,13 @@ def extract_mkkv_page(
     eff_quant = (
         quant if isinstance(quant, KvQuantKind) else KvQuantKind.from_str(str(quant))
     )
+    if eff_quant in (
+        KvQuantKind.MLA_INT4_G32_FWHT,
+        KvQuantKind.MLA_INT4_G32_FWHT_B512,
+    ):
+        raise MongrelKVCompatibilityError(
+            f"extract_mkkv_page does not support MLA quant {eff_quant.label!r} on standard MLX attention caches"
+        )
 
     layers_kv: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
     n_tokens: Optional[int] = None
